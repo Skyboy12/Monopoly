@@ -156,6 +156,9 @@ export default function GameRoomPage() {
     turnTimeoutSeconds: 30,
     activeEvents: [],
     rentMultiplier: 1,
+    forcedDiceValue: null,
+    upgradeTileIndex: -1,
+    upgradedThisTurn: false,
   })
 
   const [loadingSnapshot, setLoadingSnapshot] = useState(true)
@@ -359,6 +362,16 @@ export default function GameRoomPage() {
         turnTimeoutSeconds: nextTurnTimeoutSeconds,
         activeEvents: nextActiveEvents,
         rentMultiplier: nextRentMultiplier,
+        forcedDiceValue:
+          payload.forcedDiceValue !== undefined ? payload.forcedDiceValue : prev.forcedDiceValue,
+        upgradeTileIndex:
+          payload.upgradeTileIndex !== undefined
+            ? Number(payload.upgradeTileIndex)
+            : prev.upgradeTileIndex,
+        upgradedThisTurn:
+          payload.upgradedThisTurn !== undefined
+            ? Boolean(payload.upgradedThisTurn)
+            : prev.upgradedThisTurn,
       }
 
       const turnKey = `${nextTurnId}:${nextCurrentPlayerId}:${nextRoomStatus}`
@@ -585,10 +598,14 @@ export default function GameRoomPage() {
             break
           }
           case 'PROPERTY_BOUGHT': {
-            const buyerId = payload.playerId || message.senderId
+            const buyerId = payload.ownerId || payload.playerId || message.senderId
             const buyerName = payload.playerName || resolveActorName(buyerId)
             const tileIdx = Number(payload.tileIndex)
-            const tileName = BOARD_TILE_META[tileIdx]?.name || `Ô #${tileIdx}`
+            const tileName =
+              payload.tileName ||
+              (Number.isFinite(tileIdx) && tileIdx >= 0 ? BOARD_TILE_META[tileIdx]?.name : '') ||
+              `Ô #${tileIdx}`
+            const nextMoney = payload.remainingMoney ?? payload.playerMoney
             if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
             setActionBanner({
               key: `buy-${Date.now()}`,
@@ -598,22 +615,30 @@ export default function GameRoomPage() {
             actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
             setGameState((prev) => ({
               ...prev,
-              tiles: prev.tiles.map((t) =>
-                t.index === tileIdx ? { ...t, ownerId: buyerId } : t,
-              ),
+              tiles:
+                Number.isFinite(tileIdx) && tileIdx >= 0
+                  ? prev.tiles.map((t) =>
+                      t.index === tileIdx ? { ...t, ownerId: buyerId } : t,
+                    )
+                  : prev.tiles,
               players: prev.players.map((p) =>
-                p.id === buyerId && payload.playerMoney !== undefined
-                  ? { ...p, money: Number(payload.playerMoney) }
+                p.id === buyerId && nextMoney !== undefined
+                  ? { ...p, money: Number(nextMoney) }
                   : p,
               ),
             }))
             break
           }
           case 'PROPERTY_SOLD': {
-            const sellerId = payload.playerId || message.senderId
+            const sellerId = payload.sellerId || payload.playerId || message.senderId
             const sellerName = payload.playerName || resolveActorName(sellerId)
             const tileIdx = Number(payload.tileIndex)
-            const tileName = BOARD_TILE_META[tileIdx]?.name || `Ô #${tileIdx}`
+            const tileName =
+              payload.tileName ||
+              (Number.isFinite(tileIdx) && tileIdx >= 0 ? BOARD_TILE_META[tileIdx]?.name : '') ||
+              `Ô #${tileIdx}`
+            const nextMoney = payload.remainingMoney ?? payload.playerMoney
+            const nextDebt = payload.debt ?? payload.playerDebt
             if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
             setActionBanner({
               key: `sell-${Date.now()}`,
@@ -623,17 +648,20 @@ export default function GameRoomPage() {
             actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
             setGameState((prev) => ({
               ...prev,
-              tiles: prev.tiles.map((t) =>
-                t.index === tileIdx
-                  ? { ...t, ownerId: null, houseCount: 0, hasHotel: false }
-                  : t,
-              ),
+              tiles:
+                Number.isFinite(tileIdx) && tileIdx >= 0
+                  ? prev.tiles.map((t) =>
+                      t.index === tileIdx
+                        ? { ...t, ownerId: null, houseCount: 0, hasHotel: false }
+                        : t,
+                    )
+                  : prev.tiles,
               players: prev.players.map((p) =>
-                p.id === sellerId && payload.playerMoney !== undefined
+                p.id === sellerId
                   ? {
                       ...p,
-                      money: Number(payload.playerMoney),
-                      debt: payload.playerDebt !== undefined ? Number(payload.playerDebt) : p.debt,
+                      ...(nextMoney !== undefined ? { money: Number(nextMoney) } : {}),
+                      ...(nextDebt !== undefined ? { debt: Number(nextDebt) } : {}),
                     }
                   : p,
               ),
@@ -642,8 +670,22 @@ export default function GameRoomPage() {
           }
           case 'PROPERTY_UPGRADED': {
             if (payload.tileIndex !== undefined) {
+              const upgraderId = payload.ownerId || message.senderId
+              const upgraderName = resolveActorName(upgraderId)
+              const tileName =
+                payload.tileName || BOARD_TILE_META[Number(payload.tileIndex)]?.name || 'ô đất'
+              const levelLabel = payload.hasHotel ? 'Khách sạn' : `Nhà cấp ${payload.houseCount ?? 1}`
+              if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
+              setActionBanner({
+                key: `upgrade-${Date.now()}`,
+                text: `${upgraderName} nâng cấp ${tileName} (${levelLabel})`,
+                tone: 'success',
+              })
+              actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
               setGameState((prev) => ({
                 ...prev,
+                upgradedThisTurn:
+                  upgraderId === prev.currentPlayerId ? true : prev.upgradedThisTurn,
                 tiles: prev.tiles.map((t) =>
                   t.index === payload.tileIndex
                     ? {
@@ -656,6 +698,74 @@ export default function GameRoomPage() {
                 ),
               }))
             }
+            break
+          }
+          case 'RENT_PAID': {
+            const payerName = resolveActorName(payload.payerId || message.senderId)
+            const ownerName = resolveActorName(payload.ownerId)
+            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
+            setActionBanner({
+              key: `rent-${Date.now()}`,
+              text: `${payerName} trả ${formatMoney(payload.amount || 0)} tiền thuê cho ${ownerName}`,
+              tone: 'warn',
+            })
+            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
+            break
+          }
+          case 'TAX_PAID': {
+            const payerName = resolveActorName(payload.playerId || message.senderId)
+            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
+            setActionBanner({
+              key: `tax-${Date.now()}`,
+              text: `${payerName} nộp ${formatMoney(payload.amount || 0)} (${payload.tileName || 'Thuế'})`,
+              tone: 'warn',
+            })
+            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
+            break
+          }
+          case 'CARD_DRAWN': {
+            const actorName = resolveActorName(payload.playerId || message.senderId)
+            const desc = payload.description || payload.title || 'Rút thẻ'
+            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
+            setActionBanner({
+              key: `card-${Date.now()}`,
+              text: `${actorName}: ${desc}`,
+              tone: 'info',
+            })
+            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
+            break
+          }
+          case 'DEBT_PENDING': {
+            const debtorName = resolveActorName(payload.playerId || message.senderId)
+            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
+            setActionBanner({
+              key: `debt-${Date.now()}`,
+              text: `${debtorName} cần bán đất để trả nợ ${formatMoney(payload.amount || 0)}`,
+              tone: 'warn',
+            })
+            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
+            break
+          }
+          case 'DEBT_SETTLED': {
+            const debtorName = resolveActorName(payload.playerId || message.senderId)
+            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
+            setActionBanner({
+              key: `settled-${Date.now()}`,
+              text: `${debtorName} đã trả xong nợ`,
+              tone: 'success',
+            })
+            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
+            break
+          }
+          case 'PLAYER_BANKRUPT': {
+            const bankruptName = resolveActorName(payload.playerId || message.senderId)
+            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
+            setActionBanner({
+              key: `bankrupt-${Date.now()}`,
+              text: `${bankruptName} đã phá sản!`,
+              tone: 'warn',
+            })
+            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
             break
           }
           case 'SPECIAL_EVENT_TRIGGERED': {
@@ -1579,6 +1689,8 @@ export default function GameRoomPage() {
                   const usable =
                     !isPassive &&
                     isMyTurn &&
+                    myPlayer?.status !== 'IN_JAIL' &&
+                    (myPlayer?.debt ?? 0) === 0 &&
                     isItemPhaseCompatible(gameState.phase, item.triggerPhase)
                   return (
                     <button

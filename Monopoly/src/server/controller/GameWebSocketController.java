@@ -139,14 +139,32 @@ public class GameWebSocketController {
             return buildError(roomId, playerId, turnId, "ENGINE_NOT_FOUND", "Không tìm thấy GameEngine.");
         }
 
+        GameRoom room = engine.getRoom();
+        String preTileName = "Ô #" + tileIndex;
+        int preRefund = 0;
+        synchronized (room) {
+            Tile tile = room.getBoard().getTile(tileIndex);
+            if (tile != null && tile.getName() != null) {
+                preTileName = tile.getName();
+            }
+            if (tile instanceof PropertyTile prop) {
+                int buildingValue = 0;
+                if (prop instanceof StreetProperty sp) {
+                    buildingValue = sp.isHasHotel()
+                            ? 5 * sp.getBuildingCost()
+                            : sp.getHouseCount() * sp.getBuildingCost();
+                }
+                preRefund = (prop.getPrice() + buildingValue) / 2;
+            }
+        }
+
         ActionResult result = engine.sellProperty(roomId, playerId, turnId, tileIndex, "SELL-" + UUID.randomUUID());
         if (!result.isSuccess()) {
             return buildError(roomId, playerId, turnId, result.getCode(), result.getMessage());
         }
 
         String phaseName = engine.getEffectivePhase().name();
-        synchronized (roomId != null ? engine.getRoom() : engine) {
-            GameRoom room = engine.getRoom();
+        synchronized (room) {
             Player seller = room.getCurrentPlayer();
             if (seller == null || !seller.getId().equals(playerId)) {
                 for (Player p : room.getPlayers()) {
@@ -159,18 +177,6 @@ public class GameWebSocketController {
             if (seller == null) {
                 return buildError(roomId, playerId, turnId, "PLAYER_NOT_FOUND", "Không tìm thấy người chơi.");
             }
-            Tile tile = room.getBoard().getTile(tileIndex);
-            String tileName = (tile != null && tile.getName() != null) ? tile.getName() : ("Ô #" + tileIndex);
-            int refund = 0;
-            if (tile instanceof PropertyTile prop) {
-                int buildingValue = 0;
-                if (prop instanceof StreetProperty sp) {
-                    buildingValue = sp.isHasHotel()
-                            ? 5 * sp.getBuildingCost()
-                            : sp.getHouseCount() * sp.getBuildingCost();
-                }
-                refund = (prop.getPrice() + buildingValue) / 2;
-            }
             int debt = seller.getPendingDebt();
             boolean settled = !seller.hasPendingDebt();
 
@@ -178,8 +184,8 @@ public class GameWebSocketController {
                     "{\"sellerId\":\"%s\",\"tileIndex\":%d,\"tileName\":\"%s\",\"refund\":%d,\"remainingMoney\":%d,\"debt\":%d,\"settled\":%b,\"phase\":\"%s\"}",
                     SimpleJson.escape(playerId),
                     tileIndex,
-                    SimpleJson.escape(tileName),
-                    refund,
+                    SimpleJson.escape(preTileName),
+                    preRefund,
                     seller.getMoney(),
                     debt,
                     settled,
@@ -396,6 +402,8 @@ public class GameWebSocketController {
         String phaseName = engine.getCurrentPhase().name();
         String actionPhaseName = engine.getEffectivePhase().name();
         boolean botControl = engine.isBotControlActive();
+        int upgradeTileIndex = engine.getUpgradeableTileIndex();
+        boolean upgradedThisTurn = engine.isUpgradedThisTurn();
         GameRoom room = engine.getRoom();
         synchronized (room) {
             String resolvedHostId = hostId;
@@ -594,8 +602,6 @@ public class GameWebSocketController {
 
             Integer forcedDice = room.getForcedDiceValue();
             String forcedDiceJson = (forcedDice == null) ? "null" : String.valueOf(forcedDice);
-            int upgradeTileIndex = engine.getUpgradeableTileIndex();
-            boolean upgradedThisTurn = engine.isUpgradedThisTurn();
 
             Player current = room.getCurrentPlayer();
             String payload = String.format(

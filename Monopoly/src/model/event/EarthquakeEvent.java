@@ -51,7 +51,7 @@ public class EarthquakeEvent extends GameEvent {
         for (StreetProperty street : groupsWithBuildings.get(chosenGroup)) {
             if (street.isHasHotel()) {
                 street.setHasHotel(false);
-                street.setHouseCount(4);
+                street.setHouseCount(3);
             } else if (street.getHouseCount() > 0) {
                 street.setHouseCount(street.getHouseCount() - 1);
             }

@@ -209,7 +209,6 @@ public class ApiGatewayServer {
                     && "true".equalsIgnoreCase(data.get("auto")));
             boolean isSpecialEvent = (type == GameEngine.EngineEvent.Type.SPECIAL_EVENT_TRIGGERED);
             boolean isAlwaysBroadcastEvent = (type == GameEngine.EngineEvent.Type.DEBT_PENDING
-                    || type == GameEngine.EngineEvent.Type.PROPERTY_SOLD
                     || type == GameEngine.EngineEvent.Type.DEBT_SETTLED
                     || type == GameEngine.EngineEvent.Type.PLAYER_BANKRUPT
                     || type == GameEngine.EngineEvent.Type.RENT_PAID
@@ -225,6 +224,7 @@ public class ApiGatewayServer {
                     && type != GameEngine.EngineEvent.Type.BOT_TAKEOVER
                     && type != GameEngine.EngineEvent.Type.DICE_ROLLED
                     && type != GameEngine.EngineEvent.Type.PROPERTY_BOUGHT
+                    && type != GameEngine.EngineEvent.Type.PROPERTY_SOLD
                     && type != GameEngine.EngineEvent.Type.PROPERTY_UPGRADED
                     && type != GameEngine.EngineEvent.Type.ITEM_USED
                     && type != GameEngine.EngineEvent.Type.BAIL_PAID
@@ -387,6 +387,7 @@ public class ApiGatewayServer {
                         stompBroker.broadcastToRoom(roomId, new GameMessage(
                                 "PROPERTY_SOLD", playerId, roomId, turnId, payload
                         ));
+                        stompBroker.broadcastRoomSnapshot(roomId);
                     }
                     case DEBT_SETTLED -> {
                         roomManagerService.appendRoomLog(
@@ -450,15 +451,23 @@ public class ApiGatewayServer {
                         ));
                     }
                     case CARD_DRAWN -> {
-                        String cardTitle = data.getOrDefault("title", data.getOrDefault("cardTitle", "Thẻ sự kiện"));
-                        String description = data.getOrDefault("description", "");
+                        String deck = data.getOrDefault("deck", "");
+                        String description = data.getOrDefault("description", "Thẻ sự kiện");
+                        int moneyDelta = parseIntSafe(data.get("moneyDelta"), 0);
+                        String deckLabel = "CHANCE".equals(deck)
+                                ? "Cơ hội"
+                                : ("COMMUNITY_CHEST".equals(deck) ? "Khí vận" : "Thẻ");
                         roomManagerService.appendRoomLog(
                                 roomId,
-                                String.format(Locale.US, "%s rút thẻ: %s", actorName, cardTitle)
+                                String.format(Locale.US, "%s rút thẻ %s: %s", actorName, deckLabel, description)
                         );
                         String payload = String.format(
-                                "{\"playerId\":\"%s\",\"title\":\"%s\",\"description\":\"%s\"}",
-                                SimpleJson.escape(playerId), SimpleJson.escape(cardTitle), SimpleJson.escape(description)
+                                "{\"playerId\":\"%s\",\"deck\":\"%s\",\"title\":\"%s\",\"description\":\"%s\",\"moneyDelta\":%d}",
+                                SimpleJson.escape(playerId),
+                                SimpleJson.escape(deck),
+                                SimpleJson.escape(deckLabel),
+                                SimpleJson.escape(description),
+                                moneyDelta
                         );
                         stompBroker.broadcastToRoom(roomId, new GameMessage(
                                 "CARD_DRAWN", playerId, roomId, turnId, payload

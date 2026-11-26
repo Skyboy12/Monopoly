@@ -181,6 +181,12 @@ public class FullSystemTestRunner {
                 this::testSuiteF_RentPaidAndTaxPaidStompBroadcasts);
         runTest("Suite F", "Bot pacing: monopoly.botStepDelayMs=300 takes >= 600ms",
                 this::testSuiteF_BotPacingDelay);
+        runTest("Suite F", "No ABBA deadlock under concurrent snapshot + turn #16 event + actions",
+                this::testSuiteF_NoAbbaDeadlockSnapshotAndTurn16);
+        runTest("Suite F", "STOMP /sell-property building refund (2 houses) & single log line",
+                this::testSuiteF_SellPropertyBuildingRefundAndSingleLog);
+        runTest("Suite F", "CARD_DRAWN description & PROPERTY_BOUGHT tileIndex",
+                this::testSuiteF_CardDrawnDescriptionAndPropertyBoughtTileIndex);
 
         printSummaryAndExit();
     }
@@ -529,7 +535,7 @@ public class FullSystemTestRunner {
         s1.setHasHotel(true);
         manager.triggerEvent(new EarthquakeEvent(), room);
         assertFalse(s1.isHasHotel(), "Earthquake collapsed hotel");
-        assertEquals(4, s1.getHouseCount(), "Hotel became 4 houses");
+        assertEquals(3, s1.getHouseCount(), "Hotel became 3 houses");
 
         // ContinentalDriftEvent
         StreetProperty s2 = (StreetProperty) room.getBoard().getTile(3);
@@ -1837,6 +1843,10 @@ public class FullSystemTestRunner {
 
                         Map<String, Object> tcMsg = awaitTopicMessageOfType(c1, topicDest, "TURN_CHANGED", 5000);
                         Map<String, Object> tcPayload = MiniJson.parseObject((String) tcMsg.get("payload"));
+                        if ("EXTRA_ROLL".equals(tcPayload.get("code"))) {
+                            tcMsg = awaitTopicMessageOfType(c1, topicDest, "TURN_CHANGED", 5000);
+                            tcPayload = MiniJson.parseObject((String) tcMsg.get("payload"));
+                        }
                         assertTrue(((Number) tcPayload.get("newTurnId")).intValue() > decisionTid,
                                 "Bot advances turn after AWAITING_DECISION timeout");
                         assertFalse("TIMEOUT".equals(tcPayload.get("phase")),
@@ -2438,6 +2448,207 @@ public class FullSystemTestRunner {
             } else {
                 System.setProperty("monopoly.botStepDelayMs", prev);
             }
+        }
+    }
+
+    private void testSuiteF_NoAbbaDeadlockSnapshotAndTurn16() throws Exception {
+        GameRoom room = new GameRoom("suite-f-deadlock", "Deadlock Room", 2);
+        Player p1 = new Player("dl-p1", "P1", 1_500_000);
+        Player p2 = new Player("dl-p2", "P2", 1_500_000);
+        room.addPlayer(p1);
+        room.addPlayer(p2);
+        GameEngine engine = new GameEngine(room);
+        engine.startGame();
+        GameWebSocketController wsController = new GameWebSocketController();
+
+        CountDownLatch done = new CountDownLatch(3);
+        java.util.concurrent.atomic.AtomicReference<Throwable> err = new java.util.concurrent.atomic.AtomicReference<>();
+
+        Thread tSnap = new Thread(() -> {
+            try {
+                for (int i = 0; i < 200; i++) {
+                    wsController.buildSnapshotMessage(engine, "dl-p1", 0L, List.of(), 30, List.of());
+                }
+            } catch (Throwable t) {
+                err.compareAndSet(null, t);
+            } finally {
+                done.countDown();
+            }
+        });
+
+        Thread tTurns = new Thread(() -> {
+            try {
+                for (int i = 0; i < 20; i++) {
+                    Player cur = room.getCurrentPlayer();
+                    int tid = room.getTurnId();
+                    room.setForcedDiceValue(4);
+                    engine.rollDice(cur.getId(), tid);
+                    engine.upgradeProperty(cur.getId(), tid, cur.getPosition());
+                    engine.endTurn(cur.getId(), tid);
+                }
+            } catch (Throwable t) {
+                err.compareAndSet(null, t);
+            } finally {
+                done.countDown();
+            }
+        });
+
+        Thread tSell = new Thread(() -> {
+            try {
+                for (int i = 0; i < 100; i++) {
+                    Player cur = room.getCurrentPlayer();
+                    wsController.handleSellProperty(room.getId(), cur.getId(), room.getTurnId(), 1, engine);
+                }
+            } catch (Throwable t) {
+                err.compareAndSet(null, t);
+            } finally {
+                done.countDown();
+            }
+        });
+
+        tSnap.start();
+        tTurns.start();
+        tSell.start();
+        boolean finished = done.await(10, TimeUnit.SECONDS);
+        assertTrue(finished, "Concurrent snapshot + turn #16 + sellProperty must not ABBA-deadlock");
+        if (err.get() != null) {
+            throw new AssertionError("Concurrent thread threw exception", err.get());
+        }
+    }
+
+    private void testSuiteF_SellPropertyBuildingRefundAndSingleLog() throws Exception {
+        GatewayConfig config = new GatewayConfig(0, "dev", null, TEST_JWT_SECRET, 3600_000L);
+        CloudflareOriginFilter originFilter = config.createOriginFilter();
+        JwtTokenProvider jwtProvider = new JwtTokenProvider(config.getJwtSecret(), config.getJwtValidityMs());
+        PasswordEncoderUtil passwordEncoder = new PasswordEncoderUtil();
+        UserRepository userRepository = new UserRepository();
+        RoomManagerService rms = new RoomManagerService();
+        GameWebSocketController wsCtrl = new GameWebSocketController();
+        ApiGatewayServer server = new ApiGatewayServer(
+                config, originFilter, jwtProvider, userRepository, rms,
+                new AuthRestController(userRepository, passwordEncoder, jwtProvider),
+                new RoomRestController(rms), wsCtrl);
+        server.start();
+        try {
+            int port = server.getPort();
+            AuthUser u1 = registerViaRest(port, "sellref1", "Pass123!", "SellRef1");
+            AuthUser u2 = registerViaRest(port, "sellref2", "Pass123!", "SellRef2");
+            Map<String, String> h1 = Map.of("Authorization", "Bearer " + u1.token);
+            Map<String, String> h2 = Map.of("Authorization", "Bearer " + u2.token);
+            String roomId = (String) MiniJson.parseObject((String) MiniJson.parseObject(
+                    RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms", h1,
+                            "{\"roomName\":\"SellRefundRoom\",\"maxPlayers\":2}").body).get("payload")).get("roomId");
+            RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms/" + roomId + "/join", h2, "{}");
+            RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms/" + roomId + "/start", h1, "{}");
+
+            GameRoom freshRoom = new GameRoom("r-sell-ref", "Fresh", 2);
+            Player fp1 = new Player(u1.userId, "SellRef1", 150_000);
+            Player fp2 = new Player("other", "Other", 500_000);
+            freshRoom.addPlayer(fp1);
+            freshRoom.addPlayer(fp2);
+            GameEngine freshEngine = new GameEngine(freshRoom);
+            freshEngine.startGame();
+            StreetProperty fProp = (StreetProperty) freshRoom.getBoard().getTile(1);
+            fp1.buyProperty(fProp); // money 90_000
+            fProp.setHouseCount(2); // refund = (60k + 100k)/2 = 80_000
+            int expectedRefund = (fProp.getPrice() + 2 * fProp.getBuildingCost()) / 2;
+            fp1.addMoney(40_000); // 130_000 + 80_000 >= 200_000
+            freshRoom.setForcedDiceValue(4); // Income Tax (#4 = 200_000) -> DEBT_PENDING
+            freshEngine.rollDice(fp1.getId(), freshRoom.getTurnId());
+            assertEquals(engine.TurnPhase.AWAITING_DEBT_SETTLEMENT, freshEngine.getEffectivePhase(), "In debt settlement");
+            network.GameMessage soldMsg = wsCtrl.handleSellProperty(freshRoom.getId(), fp1.getId(), freshRoom.getTurnId(), 1, freshEngine);
+            assertEquals("PROPERTY_SOLD", soldMsg.getType(), "handleSellProperty returns PROPERTY_SOLD");
+            Map<String, Object> soldPayload = MiniJson.parseObject(soldMsg.getPayload());
+            assertEquals(expectedRefund, ((Number) soldPayload.get("refund")).intValue(),
+                    "Refund includes 2 houses: (60k + 100k)/2 = 80k");
+
+            // Also verify STOMP /sell-property logs exactly once
+            GameRoom room = rms.getRoom(roomId);
+            GameEngine engine = rms.getEngine(roomId);
+            Player p1 = room.getCurrentPlayer();
+            StreetProperty prop = (StreetProperty) room.getBoard().getTile(1);
+            try (StompWsClient c1 = new StompWsClient("127.0.0.1", port, "/ws", null)) {
+                c1.connectAndExpectFrame("Bearer " + u1.token, 4000);
+                String topicDest = "/topic/room/" + roomId;
+                c1.subscribe("sub-room-sr", topicDest);
+                awaitGameSnapshot(c1, topicDest, 3000);
+
+                p1.receivePropertyInternal(prop);
+                prop.setHouseCount(2);
+                p1.deductMoney(p1.getMoney());
+                p1.addMoney(130_000);
+                p1.setPosition(0);
+                room.setForcedDiceValue(4);
+                engine.rollDice(p1.getId(), room.getTurnId());
+
+                c1.send("/app/room/" + roomId + "/sell-property",
+                        "{\"turnId\":" + room.getTurnId() + ",\"tileIndex\":1}");
+                Map<String, Object> stompSold = awaitTopicMessageOfType(c1, topicDest, "PROPERTY_SOLD", 3000);
+                assertNotNull(stompSold, "STOMP PROPERTY_SOLD received");
+                Thread.sleep(200);
+                List<String> logs = rms.getRoomLogs(roomId);
+                long sellLogCount = logs.stream().filter(l -> l.contains("đã bán Mediterranean Avenue")).count();
+                assertEquals(1L, sellLogCount, "PROPERTY_SOLD logged exactly once (no duplicate)");
+            }
+        } finally {
+            server.stop();
+            rms.shutdown();
+        }
+    }
+
+    private void testSuiteF_CardDrawnDescriptionAndPropertyBoughtTileIndex() throws Exception {
+        GatewayConfig config = new GatewayConfig(0, "dev", null, TEST_JWT_SECRET, 3600_000L);
+        CloudflareOriginFilter originFilter = config.createOriginFilter();
+        JwtTokenProvider jwtProvider = new JwtTokenProvider(config.getJwtSecret(), config.getJwtValidityMs());
+        PasswordEncoderUtil passwordEncoder = new PasswordEncoderUtil();
+        UserRepository userRepository = new UserRepository();
+        RoomManagerService rms = new RoomManagerService();
+        GameWebSocketController wsCtrl = new GameWebSocketController();
+        ApiGatewayServer server = new ApiGatewayServer(
+                config, originFilter, jwtProvider, userRepository, rms,
+                new AuthRestController(userRepository, passwordEncoder, jwtProvider),
+                new RoomRestController(rms), wsCtrl);
+        server.start();
+        try {
+            int port = server.getPort();
+            AuthUser u1 = registerViaRest(port, "evtest1", "Pass123!", "EvTest1");
+            AuthUser u2 = registerViaRest(port, "evtest2", "Pass123!", "EvTest2");
+            Map<String, String> h1 = Map.of("Authorization", "Bearer " + u1.token);
+            Map<String, String> h2 = Map.of("Authorization", "Bearer " + u2.token);
+            String roomId = (String) MiniJson.parseObject((String) MiniJson.parseObject(
+                    RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms", h1,
+                            "{\"roomName\":\"EventRoom\",\"maxPlayers\":2}").body).get("payload")).get("roomId");
+            RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms/" + roomId + "/join", h2, "{}");
+            RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms/" + roomId + "/start", h1, "{}");
+
+            GameRoom room = rms.getRoom(roomId);
+            GameEngine engine = rms.getEngine(roomId);
+            List<EngineEvent> captured = new CopyOnWriteArrayList<>();
+            engine.addEventListener(captured::add);
+
+            // Roll 3 -> tile #3 Baltic Avenue, buy -> check tileIndex in PROPERTY_BOUGHT
+            Player p1 = room.getCurrentPlayer();
+            room.setForcedDiceValue(3);
+            engine.rollDice(p1.getId(), room.getTurnId());
+            engine.buyProperty(p1.getId(), room.getTurnId());
+            EngineEvent boughtEv = captured.stream()
+                    .filter(e -> e.getType() == EngineEvent.Type.PROPERTY_BOUGHT)
+                    .findFirst().orElse(null);
+            assertNotNull(boughtEv, "PROPERTY_BOUGHT emitted");
+            assertEquals("3", boughtEv.getData().get("tileIndex"), "PROPERTY_BOUGHT contains tileIndex");
+            engine.endTurn(p1.getId(), room.getTurnId());
+
+            // Player 2 rolls 2 -> tile #2 Community Chest 1 -> CARD_DRAWN logged with actual description
+            Player p2 = room.getCurrentPlayer();
+            room.setForcedDiceValue(2);
+            engine.rollDice(p2.getId(), room.getTurnId());
+            Thread.sleep(200);
+            List<String> logs = rms.getRoomLogs(roomId);
+            boolean hasCardLog = logs.stream().anyMatch(l -> l.contains("rút thẻ Khí vận:") && !l.endsWith("Thẻ sự kiện"));
+            assertTrue(hasCardLog, "CARD_DRAWN log contains actual card description, logs=" + logs);
+        } finally {
+            server.stop();
+            rms.shutdown();
         }
     }
 

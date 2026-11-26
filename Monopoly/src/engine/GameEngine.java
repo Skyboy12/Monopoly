@@ -146,7 +146,7 @@ public class GameEngine {
         }
     }
 
-    public synchronized GameRoom getRoom() {
+    public GameRoom getRoom() {
         return room;
     }
 
@@ -666,6 +666,7 @@ public class GameEngine {
                         player,
                         turnId,
                         Map.of(
+                                "tileIndex", String.valueOf(property.getIndex()),
                                 "tile", property.getName(),
                                 "price", String.valueOf(property.getPrice())
                         )
