@@ -110,6 +110,8 @@ public class GameWebSocketController {
         }
 
         String phaseName = engine.getEffectivePhase().name();
+        int upgradeTileIndex = engine.getUpgradeableTileIndex();
+        boolean upgradedThisTurn = engine.isUpgradedThisTurn();
         synchronized (room) {
             Player currentPlayer = room.getCurrentPlayer();
             if (currentPlayer == null) {
@@ -119,12 +121,14 @@ public class GameWebSocketController {
             PropertyTile property = (PropertyTile) tile;
 
             String payload = String.format(
-                    "{\"tileIndex\":%d,\"tileName\":\"%s\",\"price\":%d,\"ownerId\":\"%s\",\"remainingMoney\":%d,\"phase\":\"%s\"}",
+                    "{\"tileIndex\":%d,\"tileName\":\"%s\",\"price\":%d,\"ownerId\":\"%s\",\"remainingMoney\":%d,\"upgradeTileIndex\":%d,\"upgradedThisTurn\":%b,\"phase\":\"%s\"}",
                     property.getIndex(),
                     SimpleJson.escape(property.getName()),
                     property.getPrice(),
                     SimpleJson.escape(playerId),
                     currentPlayer.getMoney(),
+                    upgradeTileIndex,
+                    upgradedThisTurn,
                     phaseName
             );
             return new GameMessage("PROPERTY_BOUGHT", playerId, room.getId(), room.getTurnId(), payload);
@@ -209,6 +213,8 @@ public class GameWebSocketController {
         }
 
         String phaseName = engine.getEffectivePhase().name();
+        int upgradeTileIndex = engine.getUpgradeableTileIndex();
+        boolean upgradedThisTurn = engine.isUpgradedThisTurn();
         GameRoom room = engine.getRoom();
         synchronized (room) {
             Tile tile = room.getBoard().getTile(tileIndex);
@@ -219,7 +225,7 @@ public class GameWebSocketController {
             String ownerId = (owner != null) ? owner.getId() : playerId;
             int remainingMoney = (owner != null) ? owner.getMoney() : 0;
             String payload = String.format(
-                    "{\"tileIndex\":%d,\"tileName\":\"%s\",\"cost\":%d,\"ownerId\":\"%s\",\"houseCount\":%d,\"hasHotel\":%b,\"remainingMoney\":%d,\"phase\":\"%s\"}",
+                    "{\"tileIndex\":%d,\"tileName\":\"%s\",\"cost\":%d,\"ownerId\":\"%s\",\"houseCount\":%d,\"hasHotel\":%b,\"remainingMoney\":%d,\"upgradeTileIndex\":%d,\"upgradedThisTurn\":%b,\"phase\":\"%s\"}",
                     street.getIndex(),
                     SimpleJson.escape(street.getName()),
                     street.getBuildingCost(),
@@ -227,6 +233,8 @@ public class GameWebSocketController {
                     street.getHouseCount(),
                     street.isHasHotel(),
                     remainingMoney,
+                    upgradeTileIndex,
+                    upgradedThisTurn,
                     phaseName
             );
             return new GameMessage("PROPERTY_UPGRADED", playerId, room.getId(), room.getTurnId(), payload);

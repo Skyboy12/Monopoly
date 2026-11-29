@@ -85,7 +85,7 @@ public class GameEngine {
             if (player == null || player.getStatus() != PlayerStatus.ACTIVE) {
                 return -1;
             }
-            if (swappedPositionThisTurn || upgradedThisTurn) {
+            if (swappedPositionThisTurn) {
                 return -1;
             }
             int pos = player.getPosition();
@@ -100,7 +100,7 @@ public class GameEngine {
             if (street.getOwner() != player || street.isMortgaged() || street.isHasHotel()) {
                 return -1;
             }
-            if (street.getHouseCount() == 3 && landedHouseCount != 3) {
+            if (street.getHouseCount() >= 3 && landedHouseCount < 3) {
                 return -1;
             }
             return pos;
@@ -885,6 +885,12 @@ public class GameEngine {
             if ("FORTUNE_SWAP".equals(item.getId()) && phase == TurnPhase.AWAITING_DECISION) {
                 swappedPositionThisTurn = true;
             }
+            if ("DYNAMITE".equals(item.getId())
+                    && context != null
+                    && context.getTargetTileIndex() != null
+                    && context.getTargetTileIndex() == landedTileIndex) {
+                landedHouseCount = 0;
+            }
 
             Map<String, String> itemData = new HashMap<>();
             itemData.put("itemId", item.getId());
@@ -967,12 +973,6 @@ public class GameEngine {
                         playerId, turnId));
             }
 
-            if (upgradedThisTurn) {
-                return save(result(false, "UPGRADE_PROPERTY", actionId,
-                        "ALREADY_UPGRADED_THIS_TURN", "Mỗi lượt chỉ được nâng cấp tối đa 1 lần.",
-                        playerId, turnId));
-            }
-
             if (swappedPositionThisTurn
                     || tileIndex != player.getPosition()
                     || tileIndex != landedTileIndex) {
@@ -1007,7 +1007,7 @@ public class GameEngine {
                         playerId, turnId));
             }
 
-            if (street.getHouseCount() == 3 && landedHouseCount != 3) {
+            if (street.getHouseCount() >= 3 && landedHouseCount < 3) {
                 return save(result(false, "UPGRADE_PROPERTY", actionId,
                         "HOTEL_REQUIRES_REVISIT", "Cần quay lại ô đất này ở lượt sau để nâng cấp lên Khách sạn.",
                         playerId, turnId));
@@ -1253,6 +1253,10 @@ public class GameEngine {
                 && room.getLastDice().isDouble()
                 && consecutiveDoubles > 0) {
 
+            swappedPositionThisTurn = false;
+            landedTileIndex = -1;
+            landedHouseCount = 0;
+            upgradedThisTurn = false;
             setActionPhase(TurnPhase.AWAITING_ROLL);
 
             emit(

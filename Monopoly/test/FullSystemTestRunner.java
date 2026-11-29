@@ -3,6 +3,7 @@ package test;
 import engine.GameEngine;
 import engine.GameEngine.ActionResult;
 import engine.GameEngine.EngineEvent;
+import engine.TurnPhase;
 import engine.bot.BotController;
 import model.Board;
 import model.Dice;
@@ -171,7 +172,7 @@ public class FullSystemTestRunner {
                 this::testSuiteF_AutoBankruptcyWhenInsufficientLiquidation);
         runTest("Suite F", "Tax debt (TaxTile) & jail bail debt (JailTile 3rd turn)",
                 this::testSuiteF_TaxAndJailBailDebt);
-        runTest("Suite F", "Upgrade rules: NOT_ON_TILE, ALREADY_UPGRADED_THIS_TURN, HOTEL_REQUIRES_REVISIT & swap block",
+        runTest("Suite F", "Upgrade rules: NOT_ON_TILE, up to 3 houses immediately, HOTEL_REQUIRES_REVISIT, bonus roll & swap block",
                 this::testSuiteF_UpgradeRulesAndSwapBlock);
         runTest("Suite F", "Pre-roll items succeed at AWAITING_ROLL & double MAGIC_DICE rejected",
                 this::testSuiteF_PreRollItemsAndDoubleMagicDiceRejected);
@@ -2226,33 +2227,124 @@ public class FullSystemTestRunner {
         room.setStatus(RoomStatus.PLAYING);
 
         StreetProperty tile1 = (StreetProperty) room.getBoard().getTile(1);
-        StreetProperty tile3 = (StreetProperty) room.getBoard().getTile(3);
         p1.buyProperty(tile1);
-        p1.buyProperty(tile3);
 
         GameEngine engine = new GameEngine(room);
+        // Land on unowned tile #3 Baltic Avenue, buy it, and upgrade 3 levels (0->1->2->3) immediately
         room.setForcedDiceValue(3);
         engine.rollDice(room.getId(), p1.getId(), room.getTurnId(), "act-u1");
 
         ActionResult notOnTile = engine.upgradeProperty(room.getId(), p1.getId(), room.getTurnId(), 1, "act-u2");
         assertEquals("NOT_ON_TILE", notOnTile.getCode(), "Upgrading tile 1 while on tile 3 -> NOT_ON_TILE");
 
+        StreetProperty tile3 = (StreetProperty) room.getBoard().getTile(3);
+        assertTrue(engine.buyProperty(room.getId(), p1.getId(), room.getTurnId(), "act-u-buy3").isSuccess(), "Buy tile 3");
+        assertEquals(3, engine.getUpgradeableTileIndex(), "getUpgradeableTileIndex is 3 right after buying");
+
         ActionResult upg1 = engine.upgradeProperty(room.getId(), p1.getId(), room.getTurnId(), 3, "act-u3");
-        assertTrue(upg1.isSuccess(), "Upgrade 0->1 on landed tile succeeds: " + upg1.getCode() + " " + upg1.getMessage());
+        assertTrue(upg1.isSuccess(), "Upgrade 0->1 succeeds");
         assertEquals(1, tile3.getHouseCount(), "tile3 has 1 house");
+        assertEquals(3, engine.getUpgradeableTileIndex(), "Still upgradeable at 1 house");
 
-        ActionResult upgAgain = engine.upgradeProperty(room.getId(), p1.getId(), room.getTurnId(), 3, "act-u4");
-        assertEquals("ALREADY_UPGRADED_THIS_TURN", upgAgain.getCode(), "Second upgrade in same turn -> ALREADY_UPGRADED_THIS_TURN");
+        ActionResult upg2 = engine.upgradeProperty(room.getId(), p1.getId(), room.getTurnId(), 3, "act-u4");
+        assertTrue(upg2.isSuccess(), "Upgrade 1->2 succeeds");
+        assertEquals(2, tile3.getHouseCount(), "tile3 has 2 houses");
+        assertEquals(3, engine.getUpgradeableTileIndex(), "Still upgradeable at 2 houses");
 
-        // Advance to p1's next turn and test swap blocking upgrade
+        ActionResult upg3 = engine.upgradeProperty(room.getId(), p1.getId(), room.getTurnId(), 3, "act-u4b");
+        assertTrue(upg3.isSuccess(), "Upgrade 2->3 succeeds");
+        assertEquals(3, tile3.getHouseCount(), "tile3 has 3 houses");
+        assertFalse(tile3.isHasHotel(), "tile3 does not have hotel yet");
+        assertEquals(-1, engine.getUpgradeableTileIndex(), "Capped at 3 houses before revisit (-1)");
+
+        ActionResult upgHotelTooEarly = engine.upgradeProperty(room.getId(), p1.getId(), room.getTurnId(), 3, "act-u4c");
+        assertEquals("HOTEL_REQUIRES_REVISIT", upgHotelTooEarly.getCode(), "4th upgrade in same visit -> HOTEL_REQUIRES_REVISIT");
+
+        // Advance to p2, then back to p1; p1 revisits tile #3 -> upgrades 3->Hotel -> MAX_LEVEL
         engine.endTurn(room.getId(), p1.getId(), room.getTurnId(), "act-u5");
         room.setForcedDiceValue(5);
         engine.rollDice(room.getId(), p2.getId(), room.getTurnId(), "act-u6");
         engine.endTurn(room.getId(), p2.getId(), room.getTurnId(), "act-u7");
 
-        // Test swap blocking upgrade on a fresh turn
+        p1.setPosition(0);
+        room.setForcedDiceValue(3);
+        engine.rollDice(room.getId(), p1.getId(), room.getTurnId(), "act-u7b");
+        assertEquals(3, engine.getUpgradeableTileIndex(), "Revisit 3-house tile allows Hotel upgrade");
+        ActionResult upgHotel = engine.upgradeProperty(room.getId(), p1.getId(), room.getTurnId(), 3, "act-u7c");
+        assertTrue(upgHotel.isSuccess(), "Revisit 3->Hotel succeeds");
+        assertTrue(tile3.isHasHotel(), "tile3 now has hotel");
+        assertEquals(0, tile3.getHouseCount(), "houseCount reset to 0 on hotel");
+        assertEquals(-1, engine.getUpgradeableTileIndex(), "Max level -> -1");
+        ActionResult upgPastHotel = engine.upgradeProperty(room.getId(), p1.getId(), room.getTurnId(), 3, "act-u7d");
+        assertEquals("MAX_LEVEL", upgPastHotel.getCode(), "Upgrade past hotel -> MAX_LEVEL");
+
+        // Test bonus roll (EXTRA_ROLL on doubles): roll until p1 gets doubles on a Street, buy+upgrade, then bonus roll buy+upgrade!
+        GameRoom bonusRoom = new GameRoom("suite-f-bonus", "Bonus Roll Upgrade", 2);
+        Player bp1 = new Player("b-u1", "BonusP1", 5_000_000);
+        Player bp2 = new Player("b-u2", "BonusP2", 5_000_000);
+        bonusRoom.addPlayer(bp1);
+        bonusRoom.addPlayer(bp2);
+        bonusRoom.setStatus(RoomStatus.PLAYING);
+        GameEngine bonusEngine = new GameEngine(bonusRoom);
+        boolean verifiedBonusUpgrade = false;
+        for (int attempt = 0; attempt < 80 && !verifiedBonusUpgrade; attempt++) {
+            Player cur = bonusRoom.getCurrentPlayer();
+            int tid = bonusRoom.getTurnId();
+            if (cur == bp1) {
+                // Position bp1 at #4 so any double (2->#6, 4->#8, 10->#14, 12->#16) lands on a Street!
+                bp1.setPosition(4);
+                bonusEngine.rollDice(bp1.getId(), tid);
+                if (bonusRoom.getLastDice() != null && bonusRoom.getLastDice().isDouble()
+                        && bonusEngine.getEffectivePhase() == TurnPhase.AWAITING_DECISION) {
+                    Tile firstLand = bonusRoom.getBoard().getTile(bp1.getPosition());
+                    if (firstLand instanceof StreetProperty spFirst) {
+                        if (!spFirst.hasOwner()) {
+                            bonusEngine.buyProperty(bp1.getId(), tid);
+                        }
+                        if (spFirst.getOwner() == bp1 && !spFirst.isHasHotel() && bonusEngine.getUpgradeableTileIndex() == spFirst.getIndex()) {
+                            assertTrue(bonusEngine.upgradeProperty(bp1.getId(), tid, spFirst.getIndex()),
+                                    "Upgrade on first roll before bonus roll");
+                        }
+                    }
+                    ActionResult endRes = bonusEngine.endTurn(bonusRoom.getId(), bp1.getId(), tid, "bonus-end-" + attempt);
+                    assertEquals("EXTRA_ROLL", endRes.getCode(), "Doubles grants EXTRA_ROLL");
+                    assertEquals(tid, bonusRoom.getTurnId(), "Same turnId on EXTRA_ROLL");
+
+                    // Now on bonus roll, force landing on unowned #29 Marvin Gardens!
+                    bp1.setPosition(21);
+                    bonusRoom.setForcedDiceValue(8); // 21 + 8 = 29 (Marvin Gardens)
+                    StreetProperty marvin = (StreetProperty) bonusRoom.getBoard().getTile(29);
+                    marvin.setOwner(null);
+                    marvin.setHouseCount(0);
+                    marvin.setHasHotel(false);
+                    bonusEngine.rollDice(bp1.getId(), tid);
+                    assertTrue(bonusEngine.buyProperty(bp1.getId(), tid), "Buy Marvin Gardens on bonus roll");
+                    assertEquals(29, bonusEngine.getUpgradeableTileIndex(), "upgradeTileIndex is 29 on bonus roll!");
+                    assertTrue(bonusEngine.upgradeProperty(bp1.getId(), tid, 29), "Upgrade 1/3 on bonus roll succeeds!");
+                    assertTrue(bonusEngine.upgradeProperty(bp1.getId(), tid, 29), "Upgrade 2/3 on bonus roll succeeds!");
+                    assertTrue(bonusEngine.upgradeProperty(bp1.getId(), tid, 29), "Upgrade 3/3 on bonus roll succeeds!");
+                    assertEquals(3, marvin.getHouseCount(), "Marvin Gardens upgraded to 3 houses on bonus roll");
+                    verifiedBonusUpgrade = true;
+                    break;
+                }
+            } else {
+                bonusRoom.setForcedDiceValue(3);
+                bonusEngine.rollDice(cur.getId(), tid);
+            }
+            if (bonusEngine.getEffectivePhase() == TurnPhase.AWAITING_DECISION) {
+                bonusEngine.endTurn(cur.getId(), tid);
+            }
+        }
+        assertTrue(verifiedBonusUpgrade, "Verified buying & upgrading up to 3 houses on EXTRA_ROLL bonus turn");
+
+        // Advance to p1's next turn and test swap blocking upgrade
+        engine.endTurn(room.getId(), p1.getId(), room.getTurnId(), "act-u8a");
+        room.setForcedDiceValue(5);
+        engine.rollDice(room.getId(), p2.getId(), room.getTurnId(), "act-u8b");
+        engine.endTurn(room.getId(), p2.getId(), room.getTurnId(), "act-u8c");
+
         p2.setPosition(5);
-        p2.addMoney(1_000_000);
+        p2.addMoney(2_000_000);
         p1.getInventory().addItem(new FortuneSwapItem());
         ActionResult swapRes = engine.useItem(room.getId(), p1.getId(), room.getTurnId(), "FORTUNE_SWAP",
                 new ItemTargetContext(null, -1, -1), "act-u8");

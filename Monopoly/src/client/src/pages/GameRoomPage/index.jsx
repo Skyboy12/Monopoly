@@ -615,6 +615,14 @@ export default function GameRoomPage() {
             actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
             setGameState((prev) => ({
               ...prev,
+              upgradeTileIndex:
+                payload.upgradeTileIndex !== undefined
+                  ? Number(payload.upgradeTileIndex)
+                  : prev.upgradeTileIndex,
+              upgradedThisTurn:
+                payload.upgradedThisTurn !== undefined
+                  ? Boolean(payload.upgradedThisTurn)
+                  : prev.upgradedThisTurn,
               tiles:
                 Number.isFinite(tileIdx) && tileIdx >= 0
                   ? prev.tiles.map((t) =>
@@ -684,8 +692,18 @@ export default function GameRoomPage() {
               actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
               setGameState((prev) => ({
                 ...prev,
+                upgradeTileIndex:
+                  payload.upgradeTileIndex !== undefined
+                    ? Number(payload.upgradeTileIndex)
+                    : payload.hasHotel || Number(payload.houseCount ?? 0) >= 3
+                      ? -1
+                      : prev.upgradeTileIndex,
                 upgradedThisTurn:
-                  upgraderId === prev.currentPlayerId ? true : prev.upgradedThisTurn,
+                  payload.upgradedThisTurn !== undefined
+                    ? Boolean(payload.upgradedThisTurn)
+                    : upgraderId === prev.currentPlayerId
+                      ? true
+                      : prev.upgradedThisTurn,
                 tiles: prev.tiles.map((t) =>
                   t.index === payload.tileIndex
                     ? {
@@ -695,6 +713,11 @@ export default function GameRoomPage() {
                         buildingCost: payload.buildingCost ?? t.buildingCost,
                       }
                     : t,
+                ),
+                players: prev.players.map((p) =>
+                  p.id === upgraderId && payload.remainingMoney !== undefined
+                    ? { ...p, money: Number(payload.remainingMoney) }
+                    : p,
                 ),
               }))
             }
@@ -831,6 +854,8 @@ export default function GameRoomPage() {
                 botControl: Boolean(payload.botControl),
                 roomStatus: payload.roomStatus || prev.roomStatus,
                 lastDice: prev.lastDice,
+                upgradeTileIndex: -1,
+                upgradedThisTurn: false,
               }
             })
             break
@@ -929,8 +954,7 @@ export default function GameRoomPage() {
     isMyTurn &&
     gameState.phase === 'AWAITING_DECISION' &&
     myPlayer?.status === 'ACTIVE' &&
-    (gameState.upgradeTileIndex ?? -1) >= 0 &&
-    !gameState.upgradedThisTurn
+    (gameState.upgradeTileIndex ?? -1) >= 0
       ? gameState.tiles.filter(
           (tile) =>
             tile.index === gameState.upgradeTileIndex &&
@@ -943,6 +967,16 @@ export default function GameRoomPage() {
       : []
   const canUpgrade = upgradableTiles.length > 0
   const selectedUpgradeTile = upgradableTiles[0] || null
+  const nextUpgradeHouseLevel = selectedUpgradeTile ? (selectedUpgradeTile.houseCount ?? 0) + 1 : 1
+  const isHotelUpgrade = Boolean(selectedUpgradeTile && (selectedUpgradeTile.houseCount ?? 0) >= 3)
+  const upgradeTitleText = isHotelUpgrade
+    ? 'Nâng cấp lên Khách sạn'
+    : `Xây nhà cấp ${nextUpgradeHouseLevel}/3`
+  const upgradeQuickLabel = selectedUpgradeTile
+    ? isHotelUpgrade
+      ? `Lên KS ($${Math.round((selectedUpgradeTile.buildingCost || 50000) / 1000)}K)`
+      : `Xây nhà ${nextUpgradeHouseLevel}/3 ($${Math.round((selectedUpgradeTile.buildingCost || 50000) / 1000)}K)`
+    : ''
   const isDebtSettlement =
     isMyTurn && gameState.phase === 'AWAITING_DEBT_SETTLEMENT' && (myPlayer?.debt ?? 0) > 0
   const myOwnedTilesForSale = isDebtSettlement
@@ -1041,8 +1075,11 @@ export default function GameRoomPage() {
 
   const upgradeProperty = (tileIndexOverride) => {
     if (!canUpgrade) return
-    const targetIdx =
-      tileIndexOverride !== undefined ? Number(tileIndexOverride) : selectedUpgradeTile?.index
+    const hasExplicitIndex =
+      typeof tileIndexOverride === 'number' || typeof tileIndexOverride === 'string'
+    const targetIdx = hasExplicitIndex
+      ? Number(tileIndexOverride)
+      : selectedUpgradeTile?.index
     if (targetIdx === undefined || targetIdx === null || Number.isNaN(targetIdx)) return
     const sent = socketRef.current?.sendUpgrade(gameState.turnId, targetIdx)
     if (!sent) {
@@ -1473,6 +1510,7 @@ export default function GameRoomPage() {
             onBuy={buyProperty}
             canUpgrade={canUpgrade}
             upgradeCost={selectedUpgradeTile?.buildingCost || 50000}
+            upgradeQuickLabel={upgradeQuickLabel}
             onUpgrade={upgradeProperty}
             upgradableTileIndices={upgradableTiles.map((t) => t.index)}
             onUpgradeTile={(idx) => upgradeProperty(idx)}
@@ -1648,7 +1686,7 @@ export default function GameRoomPage() {
                     <Building2 size={20} />
                   </div>
                   <span>
-                    <strong>Nâng cấp nhà / KS</strong>
+                    <strong>{upgradeTitleText}</strong>
                     <small>
                       {selectedUpgradeTile
                         ? `${selectedUpgradeTile.name} (${formatMoney(selectedUpgradeTile.buildingCost || 50000)})`

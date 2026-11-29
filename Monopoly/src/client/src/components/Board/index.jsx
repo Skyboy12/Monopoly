@@ -44,6 +44,7 @@ export default function Board({
   onBuy,
   canUpgrade = false,
   upgradeCost = 50_000,
+  upgradeQuickLabel = '',
   onUpgrade,
   upgradableTileIndices = [],
   onUpgradeTile,
@@ -472,8 +473,12 @@ export default function Board({
                     </button>
                   )}
                   {canUpgrade && (
-                    <button type="button" className="quick-btn quick-upgrade" onClick={onUpgrade}>
-                      Nâng cấp ({formatCompactMoney(upgradeCost)})
+                    <button
+                      type="button"
+                      className="quick-btn quick-upgrade"
+                      onClick={() => onUpgrade?.()}
+                    >
+                      {upgradeQuickLabel || `Nâng cấp (${formatCompactMoney(upgradeCost)})`}
                     </button>
                   )}
                   {canEndTurn && (

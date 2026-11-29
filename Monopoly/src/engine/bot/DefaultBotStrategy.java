@@ -118,18 +118,23 @@ public class DefaultBotStrategy implements BotStrategy {
                         }
                     }
 
-                    int upgradeTileIndex = engine.getUpgradeableTileIndex();
-                    if (upgradeTileIndex >= 0) {
+                    int upgrades = 0;
+                    int upgradeTileIndex;
+                    while (upgrades < 3 && (upgradeTileIndex = engine.getUpgradeableTileIndex()) >= 0) {
                         Tile upgradeTile = room.getBoard().getTile(upgradeTileIndex);
-                        if (upgradeTile instanceof StreetProperty) {
-                            StreetProperty street = (StreetProperty) upgradeTile;
-                            if (player.getMoney() >= 4L * street.getBuildingCost()) {
-                                if (engine.upgradeProperty(playerId, turnId, street.getIndex())) {
-                                    if (!sleepQuietly(botStepDelayMs)) {
-                                        return;
-                                    }
-                                }
-                            }
+                        if (!(upgradeTile instanceof StreetProperty)) {
+                            break;
+                        }
+                        StreetProperty street = (StreetProperty) upgradeTile;
+                        if (player.getMoney() < 4L * street.getBuildingCost()) {
+                            break;
+                        }
+                        if (!engine.upgradeProperty(playerId, turnId, street.getIndex())) {
+                            break;
+                        }
+                        upgrades++;
+                        if (!sleepQuietly(botStepDelayMs)) {
+                            return;
                         }
                     }
 
