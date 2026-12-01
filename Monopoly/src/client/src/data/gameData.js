@@ -13,7 +13,7 @@ export const BOARD_TILE_META = [
   { index: 1, name: 'Mediterranean Avenue', type: 'STREET', price: 60000, color: '#92400e', group: 'BROWN' },
   { index: 2, name: 'Community Chest 1', type: 'COMMUNITY_CHEST', sub: 'Cộng đồng', price: 0 },
   { index: 3, name: 'Baltic Avenue', type: 'STREET', price: 60000, color: '#92400e', group: 'BROWN' },
-  { index: 4, name: 'Income Tax', type: 'TAX', sub: 'Thuế $200K', price: 0, taxAmount: 200000 },
+  { index: 4, name: 'Income Tax', type: 'TAX', sub: 'Thuế 10% TS', price: 0, taxAmount: 150000 },
   { index: 5, name: 'Reading Railroad', type: 'RAILROAD', price: 200000 },
   { index: 6, name: 'Oriental Avenue', type: 'STREET', price: 100000, color: '#38bdf8', group: 'LIGHT_BLUE' },
   { index: 7, name: 'Chance 1', type: 'CHANCE', sub: 'Cơ hội', price: 0 },
@@ -39,7 +39,7 @@ export const BOARD_TILE_META = [
   { index: 27, name: 'Ventnor Avenue', type: 'STREET', price: 260000, color: '#eab308', group: 'YELLOW' },
   { index: 28, name: 'Water Works', type: 'UTILITY', price: 150000 },
   { index: 29, name: 'Marvin Gardens', type: 'STREET', price: 280000, color: '#eab308', group: 'YELLOW' },
-  { index: 30, name: 'Go To Jail', type: 'GO_TO_JAIL', sub: 'Vào tù!', price: 0 },
+  { index: 30, name: 'Quỹ Độc Đắc', type: 'JACKPOT', sub: 'Thưởng Quỹ!', price: 0 },
   { index: 31, name: 'Pacific Avenue', type: 'STREET', price: 300000, color: '#10b981', group: 'GREEN' },
   { index: 32, name: 'North Carolina Avenue', type: 'STREET', price: 300000, color: '#10b981', group: 'GREEN' },
   { index: 33, name: 'Community Chest 3', type: 'COMMUNITY_CHEST', sub: 'Cộng đồng', price: 0 },
@@ -47,7 +47,7 @@ export const BOARD_TILE_META = [
   { index: 35, name: 'Short Line Railroad', type: 'RAILROAD', price: 200000 },
   { index: 36, name: 'Chance 3', type: 'CHANCE', sub: 'Cơ hội', price: 0 },
   { index: 37, name: 'Park Place', type: 'STREET', price: 350000, color: '#4f46e5', group: 'DARK_BLUE' },
-  { index: 38, name: 'Luxury Tax', type: 'TAX', sub: 'Thuế $100K', price: 0, taxAmount: 100000 },
+  { index: 38, name: 'Luxury Tax', type: 'TAX', sub: 'Thuế Xa xỉ', price: 0, taxAmount: 90000 },
   { index: 39, name: 'Boardwalk', type: 'STREET', price: 400000, color: '#4f46e5', group: 'DARK_BLUE' },
 ]
 
@@ -57,5 +57,5 @@ export const ITEM_UI_META = {
   HOSTILE_TAKEOVER: { tone: 'rose', contextType: 'targetTileIndex' },
   DYNAMITE: { tone: 'rose', contextType: 'targetTileIndex' },
   ARREST_WARRANT: { tone: 'rose', contextType: 'targetPlayerId' },
-  FORTUNE_SWAP: { tone: 'amber', contextType: 'none' },
+  FORTUNE_SWAP: { tone: 'amber', contextType: 'targetPlayerId' },
 }

@@ -17,6 +17,7 @@ import model.tile.CardTile;
 import model.tile.FreeParkingTile;
 import model.tile.GoTile;
 import model.tile.GoToJailTile;
+import model.tile.JackpotTile;
 import model.tile.JailTile;
 import model.tile.PropertyTile;
 import model.tile.RailroadProperty;
@@ -64,6 +65,8 @@ public class GameWebSocketController {
         }
 
         String phaseName = engine.getEffectivePhase().name();
+        int upgradeTileIndex = engine.getUpgradeableTileIndex();
+        int buyoutTileIndex = engine.getBuyoutTileIndex();
         synchronized (room) {
             Dice dice = room.getLastDice();
             Player player = findPlayer(room, playerId);
@@ -78,8 +81,8 @@ public class GameWebSocketController {
             int money = (player != null) ? player.getMoney() : 0;
 
             String payload = String.format(
-                    "{\"code\":\"%s\",\"playerId\":\"%s\",\"dice1\":%d,\"dice2\":%d,\"total\":%d,\"fromPosition\":%d,\"newPosition\":%d,\"finalPosition\":%d,\"playerMoney\":%d,\"phase\":\"%s\",\"currentTurnId\":%d}",
-                    result.getCode(), SimpleJson.escape(playerId), d1, d2, total, fromPosition, newPos, finalPos, money, phaseName, room.getTurnId()
+                    "{\"code\":\"%s\",\"playerId\":\"%s\",\"dice1\":%d,\"dice2\":%d,\"total\":%d,\"fromPosition\":%d,\"newPosition\":%d,\"finalPosition\":%d,\"playerMoney\":%d,\"upgradeTileIndex\":%d,\"buyoutTileIndex\":%d,\"jackpotPool\":%d,\"phase\":\"%s\",\"roomStatus\":\"%s\",\"currentTurnId\":%d}",
+                    result.getCode(), SimpleJson.escape(playerId), d1, d2, total, fromPosition, newPos, finalPos, money, upgradeTileIndex, buyoutTileIndex, room.getJackpotPool(), phaseName, room.getStatus().name(), room.getTurnId()
             );
             return new GameMessage("DICE_ROLLED", playerId, room.getId(), room.getTurnId(), payload);
         }
@@ -111,9 +114,13 @@ public class GameWebSocketController {
 
         String phaseName = engine.getEffectivePhase().name();
         int upgradeTileIndex = engine.getUpgradeableTileIndex();
+        int buyoutTileIndex = engine.getBuyoutTileIndex();
         boolean upgradedThisTurn = engine.isUpgradedThisTurn();
         synchronized (room) {
-            Player currentPlayer = room.getCurrentPlayer();
+            Player currentPlayer = findPlayer(room, playerId);
+            if (currentPlayer == null) {
+                currentPlayer = room.getCurrentPlayer();
+            }
             if (currentPlayer == null) {
                 return buildError(roomId, playerId, turnId, "PLAYER_NOT_FOUND", "Không tìm thấy người chơi hiện tại.");
             }
@@ -121,17 +128,88 @@ public class GameWebSocketController {
             PropertyTile property = (PropertyTile) tile;
 
             String payload = String.format(
-                    "{\"tileIndex\":%d,\"tileName\":\"%s\",\"price\":%d,\"ownerId\":\"%s\",\"remainingMoney\":%d,\"upgradeTileIndex\":%d,\"upgradedThisTurn\":%b,\"phase\":\"%s\"}",
+                    "{\"tileIndex\":%d,\"tileName\":\"%s\",\"price\":%d,\"ownerId\":\"%s\",\"remainingMoney\":%d,\"upgradeTileIndex\":%d,\"buyoutTileIndex\":%d,\"upgradedThisTurn\":%b,\"phase\":\"%s\",\"roomStatus\":\"%s\",\"winnerId\":\"%s\",\"winReason\":\"%s\",\"winReasonLabel\":\"%s\"}",
                     property.getIndex(),
                     SimpleJson.escape(property.getName()),
                     property.getPrice(),
                     SimpleJson.escape(playerId),
                     currentPlayer.getMoney(),
                     upgradeTileIndex,
+                    buyoutTileIndex,
                     upgradedThisTurn,
-                    phaseName
+                    phaseName,
+                    room.getStatus().name(),
+                    SimpleJson.escape(room.getWinnerId()),
+                    SimpleJson.escape(room.getWinReason()),
+                    SimpleJson.escape(room.getWinReasonLabel())
             );
             return new GameMessage("PROPERTY_BOUGHT", playerId, room.getId(), room.getTurnId(), payload);
+        }
+    }
+
+    /**
+     * Endpoint: /app/room/{roomId}/buyout-property
+     */
+    public GameMessage handleBuyoutProperty(String roomId, String playerId, int turnId, int tileIndex, GameEngine engine) {
+        if (engine == null) {
+            return buildError(roomId, playerId, turnId, "ENGINE_NOT_FOUND", "Không tìm thấy GameEngine.");
+        }
+
+        GameRoom room = engine.getRoom();
+        String previousOwnerId = "";
+        int buyoutPrice = 0;
+        synchronized (room) {
+            Player currentPlayer = room.getCurrentPlayer();
+            if (currentPlayer != null && currentPlayer.getId().equals(playerId) && tileIndex >= 0) {
+                if (currentPlayer.getPosition() != tileIndex) {
+                    return buildError(roomId, playerId, turnId,
+                            "TILE_MISMATCH", "Vị trí ô đất yêu cầu mua lại không khớp vị trí hiện tại trên Server.");
+                }
+            }
+            Tile preTile = room.getBoard().getTile(currentPlayer != null ? currentPlayer.getPosition() : tileIndex);
+            if (preTile instanceof StreetProperty sp) {
+                if (sp.getOwner() != null) {
+                    previousOwnerId = sp.getOwner().getId();
+                }
+                buyoutPrice = sp.getBuyoutPrice();
+            }
+        }
+
+        ActionResult result = engine.buyoutProperty(roomId, playerId, turnId, "BUYOUT-" + UUID.randomUUID());
+        if (!result.isSuccess()) {
+            return buildError(roomId, playerId, turnId, result.getCode(), result.getMessage());
+        }
+
+        String phaseName = engine.getEffectivePhase().name();
+        int upgradeTileIndex = engine.getUpgradeableTileIndex();
+        int buyoutTileIndex = engine.getBuyoutTileIndex();
+        boolean upgradedThisTurn = engine.isUpgradedThisTurn();
+        synchronized (room) {
+            Player buyer = findPlayer(room, playerId);
+            Player prevOwner = previousOwnerId.isEmpty() ? null : findPlayer(room, previousOwnerId);
+            Tile tile = room.getBoard().getTile(buyer != null ? buyer.getPosition() : tileIndex);
+            StreetProperty street = (StreetProperty) tile;
+
+            String payload = String.format(
+                    "{\"tileIndex\":%d,\"tileName\":\"%s\",\"price\":%d,\"ownerId\":\"%s\",\"previousOwnerId\":\"%s\",\"previousOwnerMoney\":%d,\"remainingMoney\":%d,\"houseCount\":%d,\"upgradeTileIndex\":%d,\"buyoutTileIndex\":%d,\"upgradedThisTurn\":%b,\"phase\":\"%s\",\"roomStatus\":\"%s\",\"winnerId\":\"%s\",\"winReason\":\"%s\",\"winReasonLabel\":\"%s\"}",
+                    street.getIndex(),
+                    SimpleJson.escape(street.getName()),
+                    buyoutPrice,
+                    SimpleJson.escape(playerId),
+                    SimpleJson.escape(previousOwnerId),
+                    prevOwner != null ? prevOwner.getMoney() : 0,
+                    buyer != null ? buyer.getMoney() : 0,
+                    street.getHouseCount(),
+                    upgradeTileIndex,
+                    buyoutTileIndex,
+                    upgradedThisTurn,
+                    phaseName,
+                    room.getStatus().name(),
+                    SimpleJson.escape(room.getWinnerId()),
+                    SimpleJson.escape(room.getWinReason()),
+                    SimpleJson.escape(room.getWinReasonLabel())
+            );
+            return new GameMessage("PROPERTY_BOUGHT_OUT", playerId, room.getId(), room.getTurnId(), payload);
         }
     }
 
@@ -157,6 +235,8 @@ public class GameWebSocketController {
                     buildingValue = sp.isHasHotel()
                             ? 5 * sp.getBuildingCost()
                             : sp.getHouseCount() * sp.getBuildingCost();
+                } else if (prop instanceof RailroadProperty rr) {
+                    buildingValue = rr.getUpgradeLevel() * rr.getBuildingCost();
                 }
                 preRefund = (prop.getPrice() + buildingValue) / 2;
             }
@@ -218,26 +298,52 @@ public class GameWebSocketController {
         GameRoom room = engine.getRoom();
         synchronized (room) {
             Tile tile = room.getBoard().getTile(tileIndex);
-            if (!(tile instanceof StreetProperty street)) {
-                return buildError(roomId, playerId, turnId, "NOT_STREET_PROPERTY", "Ô chỉ định không phải đất ở.");
+            if (tile instanceof StreetProperty street) {
+                Player owner = street.getOwner();
+                String ownerId = (owner != null) ? owner.getId() : playerId;
+                int remainingMoney = (owner != null) ? owner.getMoney() : 0;
+                String payload = String.format(
+                        "{\"tileIndex\":%d,\"tileName\":\"%s\",\"tileType\":\"STREET\",\"cost\":%d,\"ownerId\":\"%s\",\"houseCount\":%d,\"hasHotel\":%b,\"upgradeLevel\":0,\"remainingMoney\":%d,\"upgradeTileIndex\":%d,\"upgradedThisTurn\":%b,\"phase\":\"%s\",\"roomStatus\":\"%s\",\"winnerId\":\"%s\",\"winReason\":\"%s\",\"winReasonLabel\":\"%s\"}",
+                        street.getIndex(),
+                        SimpleJson.escape(street.getName()),
+                        street.getBuildingCost(),
+                        SimpleJson.escape(ownerId),
+                        street.getHouseCount(),
+                        street.isHasHotel(),
+                        remainingMoney,
+                        upgradeTileIndex,
+                        upgradedThisTurn,
+                        phaseName,
+                        room.getStatus().name(),
+                        SimpleJson.escape(room.getWinnerId()),
+                        SimpleJson.escape(room.getWinReason()),
+                        SimpleJson.escape(room.getWinReasonLabel())
+                );
+                return new GameMessage("PROPERTY_UPGRADED", playerId, room.getId(), room.getTurnId(), payload);
             }
-            Player owner = street.getOwner();
-            String ownerId = (owner != null) ? owner.getId() : playerId;
-            int remainingMoney = (owner != null) ? owner.getMoney() : 0;
-            String payload = String.format(
-                    "{\"tileIndex\":%d,\"tileName\":\"%s\",\"cost\":%d,\"ownerId\":\"%s\",\"houseCount\":%d,\"hasHotel\":%b,\"remainingMoney\":%d,\"upgradeTileIndex\":%d,\"upgradedThisTurn\":%b,\"phase\":\"%s\"}",
-                    street.getIndex(),
-                    SimpleJson.escape(street.getName()),
-                    street.getBuildingCost(),
-                    SimpleJson.escape(ownerId),
-                    street.getHouseCount(),
-                    street.isHasHotel(),
-                    remainingMoney,
-                    upgradeTileIndex,
-                    upgradedThisTurn,
-                    phaseName
-            );
-            return new GameMessage("PROPERTY_UPGRADED", playerId, room.getId(), room.getTurnId(), payload);
+            if (tile instanceof RailroadProperty rr) {
+                Player owner = rr.getOwner();
+                String ownerId = (owner != null) ? owner.getId() : playerId;
+                int remainingMoney = (owner != null) ? owner.getMoney() : 0;
+                String payload = String.format(
+                        "{\"tileIndex\":%d,\"tileName\":\"%s\",\"tileType\":\"RAILROAD\",\"cost\":%d,\"ownerId\":\"%s\",\"houseCount\":0,\"hasHotel\":false,\"upgradeLevel\":%d,\"remainingMoney\":%d,\"upgradeTileIndex\":%d,\"upgradedThisTurn\":%b,\"phase\":\"%s\",\"roomStatus\":\"%s\",\"winnerId\":\"%s\",\"winReason\":\"%s\",\"winReasonLabel\":\"%s\"}",
+                        rr.getIndex(),
+                        SimpleJson.escape(rr.getName()),
+                        rr.getBuildingCost(),
+                        SimpleJson.escape(ownerId),
+                        rr.getUpgradeLevel(),
+                        remainingMoney,
+                        upgradeTileIndex,
+                        upgradedThisTurn,
+                        phaseName,
+                        room.getStatus().name(),
+                        SimpleJson.escape(room.getWinnerId()),
+                        SimpleJson.escape(room.getWinReason()),
+                        SimpleJson.escape(room.getWinReasonLabel())
+                );
+                return new GameMessage("PROPERTY_UPGRADED", playerId, room.getId(), room.getTurnId(), payload);
+            }
+            return buildError(roomId, playerId, turnId, "NOT_UPGRADEABLE_PROPERTY", "Ô chỉ định không hỗ trợ nâng cấp.");
         }
     }
 
@@ -268,12 +374,19 @@ public class GameWebSocketController {
 
         GameRoom room = engine.getRoom();
         String itemName = itemId;
+        String preResolvedTargetPlayerId = (context != null) ? context.getTargetPlayerId() : null;
         synchronized (room) {
             Player targetPlayer = findPlayer(room, playerId);
             if (targetPlayer != null && targetPlayer.getInventory() != null) {
                 Item found = targetPlayer.getInventory().getItemById(itemId);
                 if (found != null && found.getName() != null && !found.getName().isBlank()) {
                     itemName = found.getName();
+                }
+                if (found instanceof model.item.FortuneSwapItem swapItem) {
+                    Player swapTarget = swapItem.resolveTargetOpponent(targetPlayer, room, context);
+                    if (swapTarget != null) {
+                        preResolvedTargetPlayerId = swapTarget.getId();
+                    }
                 }
             }
         }
@@ -285,18 +398,26 @@ public class GameWebSocketController {
         }
 
         String phaseName = engine.getEffectivePhase().name();
+        int upgradeTileIndex = engine.getUpgradeableTileIndex();
+        int buyoutTileIndex = engine.getBuyoutTileIndex();
         synchronized (room) {
             Map<String, Object> payloadMap = new LinkedHashMap<>();
             payloadMap.put("itemId", itemId);
             payloadMap.put("itemName", itemName);
             payloadMap.put("actorId", playerId);
             payloadMap.put("auto", false);
-            payloadMap.put("targetPlayerId", safeContext.getTargetPlayerId());
+            payloadMap.put("targetPlayerId", preResolvedTargetPlayerId);
             payloadMap.put("targetTileIndex", safeContext.getTargetTileIndex());
             payloadMap.put("desiredDiceValue", safeContext.getDesiredDiceValue());
             payloadMap.put("tileIndex", null);
             payloadMap.put("bot", false);
             payloadMap.put("phase", phaseName);
+            payloadMap.put("upgradeTileIndex", upgradeTileIndex);
+            payloadMap.put("buyoutTileIndex", buyoutTileIndex);
+            payloadMap.put("roomStatus", room.getStatus().name());
+            payloadMap.put("winnerId", room.getWinnerId());
+            payloadMap.put("winReason", room.getWinReason());
+            payloadMap.put("winReasonLabel", room.getWinReasonLabel());
             return new GameMessage("ITEM_USED", playerId, room.getId(), room.getTurnId(), SimpleJson.stringify(payloadMap));
         }
     }
@@ -411,6 +532,7 @@ public class GameWebSocketController {
         String actionPhaseName = engine.getEffectivePhase().name();
         boolean botControl = engine.isBotControlActive();
         int upgradeTileIndex = engine.getUpgradeableTileIndex();
+        int buyoutTileIndex = engine.getBuyoutTileIndex();
         boolean upgradedThisTurn = engine.isUpgradedThisTurn();
         GameRoom room = engine.getRoom();
         synchronized (room) {
@@ -418,6 +540,8 @@ public class GameWebSocketController {
             if ((resolvedHostId == null || resolvedHostId.isBlank()) && !room.getPlayers().isEmpty()) {
                 resolvedHostId = room.getPlayers().get(0).getId();
             }
+
+            Player current = room.getCurrentPlayer();
 
             StringBuilder playersJson = new StringBuilder("[");
             List<Player> players = room.getPlayers();
@@ -487,7 +611,13 @@ public class GameWebSocketController {
                 boolean mortgaged = (tile instanceof PropertyTile prop) && prop.isMortgaged();
                 int houseCount = (tile instanceof StreetProperty sp) ? sp.getHouseCount() : 0;
                 boolean hasHotel = (tile instanceof StreetProperty sp) && sp.isHasHotel();
-                int buildingCost = (tile instanceof StreetProperty sp) ? sp.getBuildingCost() : 0;
+                int upgradeLevel = (tile instanceof RailroadProperty rr) ? rr.getUpgradeLevel() : 0;
+                int buildingCost = (tile instanceof StreetProperty sp)
+                        ? sp.getBuildingCost()
+                        : ((tile instanceof RailroadProperty rr) ? rr.getBuildingCost() : 0);
+                int buyoutPrice = (tile instanceof StreetProperty sp && sp.hasOwner() && !sp.isHasHotel())
+                        ? sp.getBuyoutPrice()
+                        : 0;
                 String colorGroupJson = (tile instanceof StreetProperty sp && sp.getColorGroup() != null)
                         ? "\"" + SimpleJson.escape(sp.getColorGroup()) + "\""
                         : "null";
@@ -510,21 +640,20 @@ public class GameWebSocketController {
                     }
                     rtb.append("]");
                     rentTableJson = rtb.toString();
-                } else if (tile instanceof RailroadProperty) {
+                } else if (tile instanceof RailroadProperty rr) {
                     baseRent = RailroadProperty.BASE_RENT;
-                    rentTableJson = "[" + RailroadProperty.rentForCount(1) + ","
-                            + RailroadProperty.rentForCount(2) + ","
-                            + RailroadProperty.rentForCount(3) + ","
-                            + RailroadProperty.rentForCount(4) + "]";
+                    int[] rt = rr.getRentTable();
+                    rentTableJson = "[" + rt[0] + "," + rt[1] + "," + rt[2] + "," + rt[3] + "]";
                 } else if (tile instanceof UtilityProperty) {
                     baseRent = UtilityProperty.SINGLE_MULTIPLIER;
                     rentTableJson = "[" + UtilityProperty.SINGLE_MULTIPLIER + ","
                             + UtilityProperty.DOUBLE_MULTIPLIER + "]";
                 }
-                int taxAmount = (tile instanceof TaxTile tax) ? tax.getTaxAmount() : 0;
+                Player taxRefPlayer = current != null ? current : (players.isEmpty() ? null : players.get(0));
+                int taxAmount = (tile instanceof TaxTile tax) ? tax.calculateTax(taxRefPlayer, room) : 0;
 
                 tilesJson.append(String.format(
-                        "{\"index\":%d,\"name\":\"%s\",\"type\":\"%s\",\"price\":%d,\"ownerId\":%s,\"frozen\":%b,\"houseCount\":%d,\"hasHotel\":%b,\"mortgaged\":%b,\"buildingCost\":%d,\"colorGroup\":%s,\"rent\":%d,\"baseRent\":%d,\"rentTable\":%s,\"taxAmount\":%d}",
+                        "{\"index\":%d,\"name\":\"%s\",\"type\":\"%s\",\"price\":%d,\"ownerId\":%s,\"frozen\":%b,\"houseCount\":%d,\"hasHotel\":%b,\"upgradeLevel\":%d,\"buyoutPrice\":%d,\"mortgaged\":%b,\"buildingCost\":%d,\"colorGroup\":%s,\"rent\":%d,\"baseRent\":%d,\"rentTable\":%s,\"taxAmount\":%d}",
                         tile.getIndex(),
                         SimpleJson.escape(tile.getName()),
                         tileType,
@@ -533,6 +662,8 @@ public class GameWebSocketController {
                         tile.isFrozen(),
                         houseCount,
                         hasHotel,
+                        upgradeLevel,
+                        buyoutPrice,
                         mortgaged,
                         buildingCost,
                         colorGroupJson,
@@ -611,15 +742,15 @@ public class GameWebSocketController {
             Integer forcedDice = room.getForcedDiceValue();
             String forcedDiceJson = (forcedDice == null) ? "null" : String.valueOf(forcedDice);
 
-            Player current = room.getCurrentPlayer();
             String payload = String.format(
-                    "{\"roomId\":\"%s\",\"roomName\":\"%s\",\"hostId\":\"%s\",\"roomStatus\":\"%s\",\"maxPlayers\":%d,\"turnId\":%d,\"phase\":\"%s\",\"actionPhase\":\"%s\",\"botControl\":%b,\"currentPlayerId\":\"%s\",\"turnDeadlineEpochMs\":%d,\"serverTimeEpochMs\":%d,\"turnTimeoutSeconds\":%d,\"rentMultiplier\":%d,\"forcedDiceValue\":%s,\"upgradeTileIndex\":%d,\"upgradedThisTurn\":%b,\"activeEvents\":%s,\"lastDice\":%s,\"players\":%s,\"tiles\":%s,\"logs\":%s,\"timeline\":%s}",
+                    "{\"roomId\":\"%s\",\"roomName\":\"%s\",\"hostId\":\"%s\",\"roomStatus\":\"%s\",\"maxPlayers\":%d,\"turnId\":%d,\"maxTurns\":%d,\"phase\":\"%s\",\"actionPhase\":\"%s\",\"botControl\":%b,\"currentPlayerId\":\"%s\",\"turnDeadlineEpochMs\":%d,\"serverTimeEpochMs\":%d,\"turnTimeoutSeconds\":%d,\"rentMultiplier\":%d,\"jackpotPool\":%d,\"forcedDiceValue\":%s,\"upgradeTileIndex\":%d,\"buyoutTileIndex\":%d,\"upgradedThisTurn\":%b,\"winnerId\":\"%s\",\"winReason\":\"%s\",\"winReasonLabel\":\"%s\",\"activeEvents\":%s,\"lastDice\":%s,\"players\":%s,\"tiles\":%s,\"logs\":%s,\"timeline\":%s}",
                     SimpleJson.escape(room.getId()),
                     SimpleJson.escape(room.getName()),
                     SimpleJson.escape(resolvedHostId == null ? "" : resolvedHostId),
                     room.getStatus().name(),
                     room.getMaxPlayers(),
                     room.getTurnId(),
+                    GameEngine.MAX_TURNS,
                     phaseName,
                     actionPhaseName,
                     botControl,
@@ -628,9 +759,14 @@ public class GameWebSocketController {
                     serverTimeEpochMs,
                     Math.max(1, turnTimeoutSeconds),
                     room.getRentMultiplier(),
+                    room.getJackpotPool(),
                     forcedDiceJson,
                     upgradeTileIndex,
+                    buyoutTileIndex,
                     upgradedThisTurn,
+                    SimpleJson.escape(room.getWinnerId()),
+                    SimpleJson.escape(room.getWinReason()),
+                    SimpleJson.escape(room.getWinReasonLabel()),
                     activeEventsJson,
                     lastDiceJson,
                     playersJson,
@@ -649,6 +785,7 @@ public class GameWebSocketController {
         if (tile instanceof UtilityProperty) return "UTILITY";
         if (tile instanceof TaxTile) return "TAX";
         if (tile instanceof JailTile) return "JAIL";
+        if (tile instanceof JackpotTile) return "JACKPOT";
         if (tile instanceof GoToJailTile) return "GO_TO_JAIL";
         if (tile instanceof CardTile cardTile) {
             return cardTile.getDeckType() == CardTile.DeckType.CHANCE ? "CHANCE" : "COMMUNITY_CHEST";

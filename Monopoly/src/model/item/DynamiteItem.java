@@ -31,7 +31,9 @@ public class DynamiteItem extends Item {
             return false;
         }
         StreetProperty street = (StreetProperty) tile;
-        return street.getHouseCount() > 0 || street.isHasHotel();
+        return street.hasOwner()
+                && street.getOwner() != user
+                && (street.getHouseCount() > 0 || street.isHasHotel());
     }
 
     @Override

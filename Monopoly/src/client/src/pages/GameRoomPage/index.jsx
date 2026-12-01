@@ -25,6 +25,7 @@ import {
   KeyRound,
   RefreshCw,
   Building2,
+  Handshake,
 } from 'lucide-react'
 import Board from '../../components/Board'
 import {
@@ -88,21 +89,28 @@ function ItemIcon({ itemId }) {
 function getTargetableTiles(itemId, tiles = [], playerId = '', myMoney = 0) {
   if (itemId === 'DYNAMITE') {
     return tiles.filter(
-      (t) => t.type === 'STREET' && ((t.houseCount ?? 0) > 0 || Boolean(t.hasHotel)),
+      (t) =>
+        t.type === 'STREET' &&
+        Boolean(t.ownerId) &&
+        t.ownerId !== playerId &&
+        ((t.houseCount ?? 0) > 0 || Boolean(t.hasHotel)),
     )
   }
   if (itemId === 'HOSTILE_TAKEOVER') {
     return tiles.filter((t) => {
       if (!t.ownerId || t.ownerId === playerId) return false
       const buildingCost = t.buildingCost || 50000
-      const buildingVal = t.hasHotel
-        ? 5 * buildingCost
-        : (t.houseCount ?? 0) * buildingCost
+      const buildingVal =
+        t.type === 'RAILROAD'
+          ? (t.upgradeLevel ?? 0) * (t.buildingCost || 100000)
+          : t.hasHotel
+            ? 5 * buildingCost
+            : (t.houseCount ?? 0) * buildingCost
       const takeoverCost = (t.price || 0) + buildingVal
       return (myMoney ?? 0) >= takeoverCost
     })
   }
-  return tiles.filter((t) => t.type === 'STREET' && t.ownerId)
+  return tiles.filter((t) => t.type === 'STREET' && t.ownerId && t.ownerId !== playerId)
 }
 
 function describePhase(roomStatus, phase) {
@@ -147,6 +155,7 @@ export default function GameRoomPage() {
     maxPlayers: 4,
     roomStatus: 'WAITING',
     turnId: location.state?.turnId ?? 1,
+    maxTurns: 80,
     phase: 'AWAITING_ROLL',
     botControl: false,
     currentPlayerId: '',
@@ -156,9 +165,14 @@ export default function GameRoomPage() {
     turnTimeoutSeconds: 30,
     activeEvents: [],
     rentMultiplier: 1,
+    jackpotPool: 100000,
     forcedDiceValue: null,
     upgradeTileIndex: -1,
+    buyoutTileIndex: -1,
     upgradedThisTurn: false,
+    winnerId: '',
+    winReason: '',
+    winReasonLabel: '',
   })
 
   const [loadingSnapshot, setLoadingSnapshot] = useState(true)
@@ -297,6 +311,9 @@ export default function GameRoomPage() {
         players: snapshot.players,
         tiles: snapshot.tiles,
         turnId: snapshot.turnId,
+        winnerId: snapshot.winnerId || '',
+        winReason: snapshot.winReason || '',
+        winReasonLabel: snapshot.winReasonLabel || '',
       }
       try {
         sessionStorage.setItem('lastFinishedMatch', JSON.stringify(finishData))
@@ -353,6 +370,7 @@ export default function GameRoomPage() {
         maxPlayers: payload.maxPlayers ?? prev.maxPlayers,
         roomStatus: nextRoomStatus,
         turnId: nextTurnId,
+        maxTurns: Number(payload.maxTurns ?? prev.maxTurns ?? 80),
         phase: nextPhase,
         botControl: nextBotControl,
         currentPlayerId: nextCurrentPlayerId,
@@ -362,16 +380,27 @@ export default function GameRoomPage() {
         turnTimeoutSeconds: nextTurnTimeoutSeconds,
         activeEvents: nextActiveEvents,
         rentMultiplier: nextRentMultiplier,
+        jackpotPool: Number(payload.jackpotPool ?? prev.jackpotPool ?? 100000),
         forcedDiceValue:
           payload.forcedDiceValue !== undefined ? payload.forcedDiceValue : prev.forcedDiceValue,
         upgradeTileIndex:
           payload.upgradeTileIndex !== undefined
             ? Number(payload.upgradeTileIndex)
             : prev.upgradeTileIndex,
+        buyoutTileIndex:
+          payload.buyoutTileIndex !== undefined
+            ? Number(payload.buyoutTileIndex)
+            : prev.buyoutTileIndex,
         upgradedThisTurn:
           payload.upgradedThisTurn !== undefined
             ? Boolean(payload.upgradedThisTurn)
             : prev.upgradedThisTurn,
+        winnerId: payload.winnerId !== undefined ? String(payload.winnerId) : prev.winnerId,
+        winReason: payload.winReason !== undefined ? String(payload.winReason) : prev.winReason,
+        winReasonLabel:
+          payload.winReasonLabel !== undefined
+            ? String(payload.winReasonLabel)
+            : prev.winReasonLabel,
       }
 
       const turnKey = `${nextTurnId}:${nextCurrentPlayerId}:${nextRoomStatus}`
@@ -593,8 +622,23 @@ export default function GameRoomPage() {
                 turnId: payload.currentTurnId ?? message.turnId ?? prev.turnId,
                 phase: nextPhase,
                 lastDice: diceObj,
+                upgradeTileIndex:
+                  payload.upgradeTileIndex !== undefined
+                    ? Number(payload.upgradeTileIndex)
+                    : prev.upgradeTileIndex,
+                buyoutTileIndex:
+                  payload.buyoutTileIndex !== undefined
+                    ? Number(payload.buyoutTileIndex)
+                    : prev.buyoutTileIndex,
+                jackpotPool:
+                  payload.jackpotPool !== undefined
+                    ? Number(payload.jackpotPool)
+                    : prev.jackpotPool,
               }
             })
+            if (payload.roomStatus === 'FINISHED') {
+              void fetchSnapshot()
+            }
             break
           }
           case 'PROPERTY_BOUGHT': {
@@ -619,6 +663,10 @@ export default function GameRoomPage() {
                 payload.upgradeTileIndex !== undefined
                   ? Number(payload.upgradeTileIndex)
                   : prev.upgradeTileIndex,
+              buyoutTileIndex:
+                payload.buyoutTileIndex !== undefined
+                  ? Number(payload.buyoutTileIndex)
+                  : -1,
               upgradedThisTurn:
                 payload.upgradedThisTurn !== undefined
                   ? Boolean(payload.upgradedThisTurn)
@@ -635,6 +683,53 @@ export default function GameRoomPage() {
                   : p,
               ),
             }))
+            if (payload.roomStatus === 'FINISHED') {
+              void fetchSnapshot()
+            }
+            break
+          }
+          case 'PROPERTY_BOUGHT_OUT': {
+            const buyerId = payload.ownerId || payload.playerId || message.senderId
+            const prevOwnerId = payload.previousOwnerId || ''
+            const buyerName = payload.playerName || resolveActorName(buyerId)
+            const tileIdx = Number(payload.tileIndex)
+            const tileName =
+              payload.tileName ||
+              (Number.isFinite(tileIdx) && tileIdx >= 0 ? BOARD_TILE_META[tileIdx]?.name : '') ||
+              `Ô #${tileIdx}`
+            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
+            setActionBanner({
+              key: `buyout-${Date.now()}`,
+              text: `${buyerName || 'Người chơi'} đã mua đứt ${tileName} (${formatMoney(payload.price || 0)})`,
+              tone: 'warn',
+            })
+            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2800)
+            setGameState((prev) => ({
+              ...prev,
+              upgradeTileIndex:
+                payload.upgradeTileIndex !== undefined
+                  ? Number(payload.upgradeTileIndex)
+                  : prev.upgradeTileIndex,
+              buyoutTileIndex: -1,
+              tiles:
+                Number.isFinite(tileIdx) && tileIdx >= 0
+                  ? prev.tiles.map((t) =>
+                      t.index === tileIdx ? { ...t, ownerId: buyerId } : t,
+                    )
+                  : prev.tiles,
+              players: prev.players.map((p) => {
+                if (p.id === buyerId && payload.remainingMoney !== undefined) {
+                  return { ...p, money: Number(payload.remainingMoney) }
+                }
+                if (prevOwnerId && p.id === prevOwnerId && payload.previousOwnerMoney !== undefined) {
+                  return { ...p, money: Number(payload.previousOwnerMoney) }
+                }
+                return p
+              }),
+            }))
+            if (payload.roomStatus === 'FINISHED') {
+              void fetchSnapshot()
+            }
             break
           }
           case 'PROPERTY_SOLD': {
@@ -682,7 +777,13 @@ export default function GameRoomPage() {
               const upgraderName = resolveActorName(upgraderId)
               const tileName =
                 payload.tileName || BOARD_TILE_META[Number(payload.tileIndex)]?.name || 'ô đất'
-              const levelLabel = payload.hasHotel ? 'Khách sạn' : `Nhà cấp ${payload.houseCount ?? 1}`
+              const isRailroadUpg =
+                payload.tileType === 'RAILROAD' || Number(payload.upgradeLevel ?? 0) > 0
+              const levelLabel = isRailroadUpg
+                ? `Ga cấp ${payload.upgradeLevel ?? 1}`
+                : payload.hasHotel
+                  ? 'Khách sạn'
+                  : `Nhà cấp ${payload.houseCount ?? 1}`
               if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
               setActionBanner({
                 key: `upgrade-${Date.now()}`,
@@ -695,7 +796,7 @@ export default function GameRoomPage() {
                 upgradeTileIndex:
                   payload.upgradeTileIndex !== undefined
                     ? Number(payload.upgradeTileIndex)
-                    : payload.hasHotel || Number(payload.houseCount ?? 0) >= 3
+                    : isRailroadUpg || payload.hasHotel || Number(payload.houseCount ?? 0) >= 3
                       ? -1
                       : prev.upgradeTileIndex,
                 upgradedThisTurn:
@@ -710,6 +811,10 @@ export default function GameRoomPage() {
                         ...t,
                         houseCount: payload.houseCount ?? t.houseCount ?? 0,
                         hasHotel: Boolean(payload.hasHotel),
+                        upgradeLevel:
+                          payload.upgradeLevel !== undefined
+                            ? Number(payload.upgradeLevel)
+                            : t.upgradeLevel ?? 0,
                         buildingCost: payload.buildingCost ?? t.buildingCost,
                       }
                     : t,
@@ -720,6 +825,9 @@ export default function GameRoomPage() {
                     : p,
                 ),
               }))
+              if (payload.roomStatus === 'FINISHED') {
+                void fetchSnapshot()
+              }
             }
             break
           }
@@ -744,6 +852,23 @@ export default function GameRoomPage() {
               tone: 'warn',
             })
             actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
+            if (payload.jackpotPool !== undefined) {
+              setGameState((prev) => ({ ...prev, jackpotPool: Number(payload.jackpotPool) }))
+            }
+            break
+          }
+          case 'JACKPOT_CLAIMED': {
+            const winnerName = resolveActorName(payload.playerId || message.senderId)
+            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
+            setActionBanner({
+              key: `jackpot-${Date.now()}`,
+              text: `${winnerName} trúng Quỹ Độc Đắc +${formatMoney(payload.amount || 0)}!`,
+              tone: 'success',
+            })
+            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 3200)
+            if (payload.jackpotPool !== undefined) {
+              setGameState((prev) => ({ ...prev, jackpotPool: Number(payload.jackpotPool) }))
+            }
             break
           }
           case 'CARD_DRAWN': {
@@ -831,6 +956,22 @@ export default function GameRoomPage() {
               window.clearTimeout(itemFxTimerRef.current)
             }
             itemFxTimerRef.current = window.setTimeout(() => setItemFx(null), 2400)
+            if (payload.upgradeTileIndex !== undefined || payload.buyoutTileIndex !== undefined) {
+              setGameState((prev) => ({
+                ...prev,
+                upgradeTileIndex:
+                  payload.upgradeTileIndex !== undefined
+                    ? Number(payload.upgradeTileIndex)
+                    : prev.upgradeTileIndex,
+                buyoutTileIndex:
+                  payload.buyoutTileIndex !== undefined
+                    ? Number(payload.buyoutTileIndex)
+                    : prev.buyoutTileIndex,
+              }))
+            }
+            if (payload.roomStatus === 'FINISHED') {
+              void fetchSnapshot()
+            }
             break
           }
           case 'TURN_CHANGED': {
@@ -855,6 +996,7 @@ export default function GameRoomPage() {
                 roomStatus: payload.roomStatus || prev.roomStatus,
                 lastDice: prev.lastDice,
                 upgradeTileIndex: -1,
+                buyoutTileIndex: -1,
                 upgradedThisTurn: false,
               }
             })
@@ -955,28 +1097,71 @@ export default function GameRoomPage() {
     gameState.phase === 'AWAITING_DECISION' &&
     myPlayer?.status === 'ACTIVE' &&
     (gameState.upgradeTileIndex ?? -1) >= 0
-      ? gameState.tiles.filter(
-          (tile) =>
-            tile.index === gameState.upgradeTileIndex &&
-            tile.type === 'STREET' &&
-            tile.ownerId === playerId &&
-            !tile.hasHotel &&
-            !tile.mortgaged &&
-            (myPlayer?.money ?? 0) >= (tile.buildingCost || 50000),
-        )
+      ? gameState.tiles.filter((tile) => {
+          if (
+            tile.index !== gameState.upgradeTileIndex ||
+            tile.ownerId !== playerId ||
+            tile.mortgaged
+          ) {
+            return false
+          }
+          if (tile.type === 'STREET') {
+            return !tile.hasHotel && (myPlayer?.money ?? 0) >= (tile.buildingCost || 50000)
+          }
+          if (tile.type === 'RAILROAD') {
+            return (
+              (tile.upgradeLevel ?? 0) < 3 &&
+              (myPlayer?.money ?? 0) >= (tile.buildingCost || 100000)
+            )
+          }
+          return false
+        })
       : []
   const canUpgrade = upgradableTiles.length > 0
   const selectedUpgradeTile = upgradableTiles[0] || null
+  const isRailroadUpgrade = selectedUpgradeTile?.type === 'RAILROAD'
   const nextUpgradeHouseLevel = selectedUpgradeTile ? (selectedUpgradeTile.houseCount ?? 0) + 1 : 1
-  const isHotelUpgrade = Boolean(selectedUpgradeTile && (selectedUpgradeTile.houseCount ?? 0) >= 3)
-  const upgradeTitleText = isHotelUpgrade
-    ? 'Nâng cấp lên Khách sạn'
-    : `Xây nhà cấp ${nextUpgradeHouseLevel}/3`
+  const nextStationLevel = selectedUpgradeTile ? (selectedUpgradeTile.upgradeLevel ?? 0) + 1 : 1
+  const isHotelUpgrade = Boolean(
+    selectedUpgradeTile &&
+      selectedUpgradeTile.type === 'STREET' &&
+      (selectedUpgradeTile.houseCount ?? 0) >= 3,
+  )
+  const upgradeTitleText = isRailroadUpgrade
+    ? `Nâng cấp Nhà ga cấp ${nextStationLevel}/3`
+    : isHotelUpgrade
+      ? 'Nâng cấp lên Khách sạn'
+      : `Xây nhà cấp ${nextUpgradeHouseLevel}/3`
   const upgradeQuickLabel = selectedUpgradeTile
-    ? isHotelUpgrade
-      ? `Lên KS ($${Math.round((selectedUpgradeTile.buildingCost || 50000) / 1000)}K)`
-      : `Xây nhà ${nextUpgradeHouseLevel}/3 ($${Math.round((selectedUpgradeTile.buildingCost || 50000) / 1000)}K)`
+    ? isRailroadUpgrade
+      ? `Nâng ga ${nextStationLevel}/3 ($${Math.round((selectedUpgradeTile.buildingCost || 100000) / 1000)}K)`
+      : isHotelUpgrade
+        ? `Lên KS ($${Math.round((selectedUpgradeTile.buildingCost || 50000) / 1000)}K)`
+        : `Xây nhà ${nextUpgradeHouseLevel}/3 ($${Math.round((selectedUpgradeTile.buildingCost || 50000) / 1000)}K)`
     : ''
+
+  const buyoutCandidateTile =
+    isMyTurn &&
+    gameState.phase === 'AWAITING_DECISION' &&
+    myPlayer?.status === 'ACTIVE' &&
+    (gameState.buyoutTileIndex ?? -1) >= 0
+      ? gameState.tiles.find(
+          (tile) =>
+            tile.index === gameState.buyoutTileIndex &&
+            tile.type === 'STREET' &&
+            Boolean(tile.ownerId) &&
+            tile.ownerId !== playerId &&
+            !tile.hasHotel &&
+            !tile.frozen,
+        ) || null
+      : null
+  const buyoutPrice = buyoutCandidateTile
+    ? buyoutCandidateTile.buyoutPrice ||
+      2 *
+        ((buyoutCandidateTile.price || 0) +
+          (buyoutCandidateTile.houseCount || 0) * (buyoutCandidateTile.buildingCost || 50000))
+    : 0
+  const canBuyout = Boolean(buyoutCandidateTile && (myPlayer?.money ?? 0) >= buyoutPrice)
   const isDebtSettlement =
     isMyTurn && gameState.phase === 'AWAITING_DEBT_SETTLEMENT' && (myPlayer?.debt ?? 0) > 0
   const myOwnedTilesForSale = isDebtSettlement
@@ -1073,6 +1258,14 @@ export default function GameRoomPage() {
     }
   }
 
+  const buyoutProperty = () => {
+    if (!canBuyout || !buyoutCandidateTile) return
+    const sent = socketRef.current?.sendBuyout(gameState.turnId, buyoutCandidateTile.index)
+    if (!sent) {
+      showToast('WebSocket chưa sẵn sàng.')
+    }
+  }
+
   const upgradeProperty = (tileIndexOverride) => {
     if (!canUpgrade) return
     const hasExplicitIndex =
@@ -1142,6 +1335,25 @@ export default function GameRoomPage() {
       return
     }
     const meta = ITEM_UI_META[item.id] || { contextType: 'none' }
+    if (item.id === 'FORTUNE_SWAP') {
+      const swapOpponents = gameState.players.filter(
+        (p) => p.id !== playerId && p.status === 'ACTIVE',
+      )
+      if (swapOpponents.length === 0) {
+        showToast('Không có đối thủ nào đang tự do ngoài tù để hoán đổi vị trí.')
+        return
+      }
+      if (swapOpponents.length === 1) {
+        const sent = socketRef.current?.sendItem(gameState.turnId, item.id, {
+          targetPlayerId: swapOpponents[0].id,
+        })
+        if (!sent) showToast('WebSocket chưa sẵn sàng.')
+        return
+      }
+      setTargetPlayerId(swapOpponents[0].id)
+      setPendingItem(item)
+      return
+    }
     if (meta.contextType === 'none') {
       const sent = socketRef.current?.sendItem(gameState.turnId, item.id, {})
       if (!sent) showToast('WebSocket chưa sẵn sàng.')
@@ -1152,7 +1364,11 @@ export default function GameRoomPage() {
       const firstOpponent = gameState.players.find(
         (p) => p.id !== playerId && p.status === 'ACTIVE',
       )
-      setTargetPlayerId(firstOpponent?.id || '')
+      if (!firstOpponent) {
+        showToast('Không có người chơi mục tiêu hợp lệ.')
+        return
+      }
+      setTargetPlayerId(firstOpponent.id)
     } else if (meta.contextType === 'targetTileIndex') {
       const candidates = getTargetableTiles(
         item.id,
@@ -1160,7 +1376,15 @@ export default function GameRoomPage() {
         playerId,
         myPlayer?.money ?? 0,
       )
-      setTargetTileIndex(candidates[0] ? String(candidates[0].index) : '')
+      if (candidates.length === 0) {
+        showToast(
+          item.id === 'DYNAMITE'
+            ? 'Đối thủ chưa có nhà hoặc khách sạn nào để phá hủy.'
+            : 'Chưa có tài sản đối thủ phù hợp để thu mua.',
+        )
+        return
+      }
+      setTargetTileIndex(String(candidates[0].index))
     }
     setPendingItem(item)
   }
@@ -1220,33 +1444,53 @@ export default function GameRoomPage() {
     })
     .slice(0, 60)
 
+  const computedItems = myItems.map((item) => {
+    const isPassive = item.id === 'RENT_SHIELD' || item.triggerPhase === 'PASSIVE'
+    const phaseOk = isItemPhaseCompatible(gameState.phase, item.triggerPhase)
+    const inJailOrDebt = myPlayer?.status === 'IN_JAIL' || (myPlayer?.debt ?? 0) > 0
+    const needsActiveOpponent =
+      item.id === 'ARREST_WARRANT' || item.id === 'FORTUNE_SWAP'
+    const needsTargetTile =
+      item.id === 'DYNAMITE' || item.id === 'HOSTILE_TAKEOVER'
+    const availableTargetTiles = needsTargetTile
+      ? getTargetableTiles(item.id, gameState.tiles, playerId, myPlayer?.money ?? 0)
+      : []
+    const hasValidTarget = needsActiveOpponent
+      ? activeOpponents.length > 0
+      : needsTargetTile
+        ? availableTargetTiles.length > 0
+        : true
+    const usable = !isPassive && isMyTurn && phaseOk && !inJailOrDebt && hasValidTarget
+    let reason = ''
+    if (isPassive) {
+      reason = 'Tự động kích hoạt khi trả tiền thuê'
+    } else if (!isMyTurn) {
+      reason = 'Chưa tới lượt của bạn'
+    } else if (myPlayer?.status === 'IN_JAIL') {
+      reason = 'Không thể dùng vật phẩm khi đang ở tù'
+    } else if ((myPlayer?.debt ?? 0) > 0) {
+      reason = 'Cần trả hết nợ trước khi dùng vật phẩm'
+    } else if (!phaseOk) {
+      reason = `Chỉ dùng ở pha ${item.triggerPhase}`
+    } else if (needsActiveOpponent && activeOpponents.length === 0) {
+      reason = 'Không có đối thủ đang tự do ngoài tù'
+    } else if (item.id === 'DYNAMITE' && availableTargetTiles.length === 0) {
+      reason = 'Đối thủ chưa có nhà hoặc khách sạn nào'
+    } else if (item.id === 'HOSTILE_TAKEOVER' && availableTargetTiles.length === 0) {
+      reason = 'Chưa có tài sản đối thủ đủ ngân sách thu mua'
+    }
+    return {
+      id: item.id,
+      name: item.name,
+      description: item.description || '',
+      triggerPhase: item.triggerPhase,
+      usable,
+      reason,
+    }
+  })
+
   const itemControls = {
-    items: myItems.map((item) => {
-      const isPassive = item.id === 'RENT_SHIELD' || item.triggerPhase === 'PASSIVE'
-      const phaseOk = isItemPhaseCompatible(gameState.phase, item.triggerPhase)
-      const inJailOrDebt = myPlayer?.status === 'IN_JAIL' || (myPlayer?.debt ?? 0) > 0
-      const usable = !isPassive && isMyTurn && phaseOk && !inJailOrDebt
-      let reason = ''
-      if (isPassive) {
-        reason = 'Tự động kích hoạt khi trả tiền thuê'
-      } else if (!isMyTurn) {
-        reason = 'Chưa tới lượt của bạn'
-      } else if (myPlayer?.status === 'IN_JAIL') {
-        reason = 'Không thể dùng vật phẩm khi đang ở tù'
-      } else if ((myPlayer?.debt ?? 0) > 0) {
-        reason = 'Cần trả hết nợ trước khi dùng vật phẩm'
-      } else if (!phaseOk) {
-        reason = `Chỉ dùng ở pha ${item.triggerPhase}`
-      }
-      return {
-        id: item.id,
-        name: item.name,
-        description: item.description || '',
-        triggerPhase: item.triggerPhase,
-        usable,
-        reason,
-      }
-    }),
+    items: computedItems,
     pendingItem,
     targetableTileIndices: targetableTiles.map((t) => t.index),
     desiredDiceValue,
@@ -1402,7 +1646,9 @@ export default function GameRoomPage() {
                 <Users size={14} />
                 Người chơi ({gameState.players.length}/{gameState.maxPlayers})
               </span>
-              <b>Turn #{gameState.turnId}</b>
+              <b>
+                Turn #{gameState.turnId}/{gameState.maxTurns || 80}
+              </b>
             </div>
             <div className="players-list">
               {gameState.players.map((player) => {
@@ -1508,6 +1754,9 @@ export default function GameRoomPage() {
             canBuy={canBuy}
             buyPrice={myTile?.price ?? 0}
             onBuy={buyProperty}
+            canBuyout={canBuyout}
+            buyoutPrice={buyoutPrice}
+            onBuyout={buyoutProperty}
             canUpgrade={canUpgrade}
             upgradeCost={selectedUpgradeTile?.buildingCost || 50000}
             upgradeQuickLabel={upgradeQuickLabel}
@@ -1524,6 +1773,7 @@ export default function GameRoomPage() {
             statusHeadline={statusHeadline}
             activeEvents={gameState.activeEvents}
             rentMultiplier={gameState.rentMultiplier}
+            jackpotPool={gameState.jackpotPool}
             itemControls={itemControls}
             itemFx={itemFx}
             highlightedPlayerId={highlightedPlayerId}
@@ -1545,7 +1795,10 @@ export default function GameRoomPage() {
                 )}
               </span>
             </div>
-            <b>Turn #{gameState.turnId}</b>
+            <b>
+              Quỹ: {formatMoney(gameState.jackpotPool || 100000)} • Turn #{gameState.turnId}/
+              {gameState.maxTurns || 80}
+            </b>
           </div>
         </section>
 
@@ -1635,6 +1888,27 @@ export default function GameRoomPage() {
               </span>
             </button>
 
+            {buyoutCandidateTile && (
+              <button
+                type="button"
+                className={`side-action buyout-action ${canBuyout ? 'enabled' : ''}`}
+                disabled={!canBuyout}
+                onClick={buyoutProperty}
+              >
+                <div>
+                  <Handshake size={20} />
+                </div>
+                <span>
+                  <strong>Mua lại ô đất ({formatMoney(buyoutPrice)})</strong>
+                  <small>
+                    {canBuyout
+                      ? `Mua đứt ${buyoutCandidateTile.name} (200% giá trị)`
+                      : `Cần ${formatMoney(buyoutPrice)} để mua đứt ${buyoutCandidateTile.name}`}
+                  </small>
+                </span>
+              </button>
+            )}
+
             {isDebtSettlement && (
               <div className="debt-panel">
                 <div className="debt-panel-head">
@@ -1649,9 +1923,12 @@ export default function GameRoomPage() {
                   ) : (
                     myOwnedTilesForSale.map((tile) => {
                       const bCost = tile.buildingCost || 50000
-                      const bVal = tile.hasHotel
-                        ? 5 * bCost
-                        : (tile.houseCount ?? 0) * bCost
+                      const bVal =
+                        tile.type === 'RAILROAD'
+                          ? (tile.upgradeLevel ?? 0) * (tile.buildingCost || 100000)
+                          : tile.hasHotel
+                            ? 5 * bCost
+                            : (tile.houseCount ?? 0) * bCost
                       const refund = Math.floor(((tile.price || 0) + bVal) / 2)
                       return (
                         <div className="debt-sell-row" key={tile.index}>
@@ -1721,15 +1998,11 @@ export default function GameRoomPage() {
               <p className="muted-panel-text">Túi đồ trống</p>
             ) : (
               <div className="inventory-grid">
-                {myItems.map((item, idx) => {
-                  const meta = ITEM_UI_META[item.id] || { tone: 'rose' }
-                  const isPassive = item.id === 'RENT_SHIELD' || item.triggerPhase === 'PASSIVE'
-                  const usable =
-                    !isPassive &&
-                    isMyTurn &&
-                    myPlayer?.status !== 'IN_JAIL' &&
-                    (myPlayer?.debt ?? 0) === 0 &&
-                    isItemPhaseCompatible(gameState.phase, item.triggerPhase)
+                {computedItems.map((ctrlItem, idx) => {
+                  const rawItem = myItems[idx] || ctrlItem
+                  const meta = ITEM_UI_META[ctrlItem.id] || { tone: 'rose' }
+                  const isPassive = ctrlItem.id === 'RENT_SHIELD' || ctrlItem.triggerPhase === 'PASSIVE'
+                  const usable = ctrlItem.usable
                   return (
                     <button
                       type="button"
@@ -1737,14 +2010,16 @@ export default function GameRoomPage() {
                       disabled={!usable && !isPassive}
                       title={
                         isPassive
-                          ? `${item.name}: Tự động chắn tiền thuê`
-                          : `${item.name}: ${item.description || ''} (${item.triggerPhase})`
+                          ? `${ctrlItem.name}: Tự động chắn tiền thuê`
+                          : usable
+                            ? `${ctrlItem.name}: ${ctrlItem.description || ''}`
+                            : `${ctrlItem.name}: ${ctrlItem.reason || 'Chưa thể sử dụng'}`
                       }
-                      onClick={() => openOrUseItem(item)}
-                      key={`${item.id}-${idx}`}
+                      onClick={() => openOrUseItem(rawItem)}
+                      key={`${ctrlItem.id}-${idx}`}
                     >
-                      <ItemIcon itemId={item.id} />
-                      <span>{item.name}</span>
+                      <ItemIcon itemId={ctrlItem.id} />
+                      <span>{ctrlItem.name}</span>
                       {isPassive && (
                         <small className="item-passive-badge">Tự động chắn tiền thuê</small>
                       )}

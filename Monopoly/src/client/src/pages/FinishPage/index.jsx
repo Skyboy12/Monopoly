@@ -6,15 +6,18 @@ import { PLAYER_COLORS } from '../../data/gameData'
 import api, { parseGamePayload } from '../../plugins/api'
 import { formatMoney } from '../../utils/money'
 
-function computeStandings(players, tiles) {
+function computeStandings(players, tiles, winnerId = '') {
   const tilePriceByOwner = {}
   if (Array.isArray(tiles)) {
     tiles.forEach((tile) => {
       if (tile.ownerId) {
         const buildingCost = tile.buildingCost || 50000
-        const buildingValue = tile.hasHotel
-          ? 5 * buildingCost
-          : (tile.houseCount || 0) * buildingCost
+        const buildingValue =
+          tile.type === 'RAILROAD'
+            ? (tile.upgradeLevel || 0) * (tile.buildingCost || 100000)
+            : tile.hasHotel
+              ? 5 * buildingCost
+              : (tile.houseCount || 0) * buildingCost
         tilePriceByOwner[tile.ownerId] =
           (tilePriceByOwner[tile.ownerId] || 0) + (tile.price || 0) + buildingValue
       }
@@ -45,6 +48,9 @@ function computeStandings(players, tiles) {
       }
     })
     .sort((a, b) => {
+      if (winnerId && (a.id === winnerId) !== (b.id === winnerId)) {
+        return a.id === winnerId ? -1 : 1
+      }
       if (a.isBankrupt !== b.isBankrupt) return a.isBankrupt ? 1 : -1
       if (b.netWorth !== a.netWorth) return b.netWorth - a.netWorth
       return b.cash - a.cash
@@ -100,6 +106,9 @@ export default function FinishPage() {
             players: payload.players,
             tiles: payload.tiles,
             turnId: payload.turnId,
+            winnerId: payload.winnerId || '',
+            winReason: payload.winReason || '',
+            winReasonLabel: payload.winReasonLabel || '',
           }
           setMatchState(next)
           try {
@@ -155,7 +164,7 @@ export default function FinishPage() {
     )
   }
 
-  const standings = computeStandings(rawPlayers, state.tiles)
+  const standings = computeStandings(rawPlayers, state.tiles, state.winnerId)
   const winner = standings[0]
   const podiumOrder = [standings[1], standings[0], standings[2]].filter(Boolean)
 
@@ -179,6 +188,12 @@ export default function FinishPage() {
             <h1>
               <Crown size={24} /> {winner.name}
             </h1>
+            {state.winReasonLabel && (
+              <div className="win-reason-pill">
+                <Trophy size={13} />
+                <span>{state.winReasonLabel}</span>
+              </div>
+            )}
             <p>Tổng tài sản {formatMoney(winner.netWorth)}</p>
           </div>
           <div className="podium">

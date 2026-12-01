@@ -42,6 +42,9 @@ export default function Board({
   canBuy = false,
   buyPrice = 0,
   onBuy,
+  canBuyout = false,
+  buyoutPrice = 0,
+  onBuyout,
   canUpgrade = false,
   upgradeCost = 50_000,
   upgradeQuickLabel = '',
@@ -58,6 +61,7 @@ export default function Board({
   statusHeadline = 'Đang đồng bộ trạng thái...',
   activeEvents = [],
   rentMultiplier = 1,
+  jackpotPool = 100_000,
   itemControls = null,
   itemFx = null,
   highlightedPlayerId = null,
@@ -266,11 +270,13 @@ export default function Board({
             const hasPawns = playersHere.length > 0
             const isChance = tile.type === 'CHANCE'
             const isChest = tile.type === 'COMMUNITY_CHEST'
+            const isJackpot = tile.type === 'JACKPOT'
             const houseCount = Number(tile.houseCount ?? 0)
             const hasHotel = Boolean(tile.hasHotel)
+            const upgradeLevel = Number(tile.upgradeLevel ?? 0)
             const rentTable = Array.isArray(tile.rentTable) ? tile.rentTable : []
-            let currentRent = 0
-            if (ownerInfo && !tile.mortgaged && !tile.frozen && rentTable.length > 0) {
+            let currentRent = Number(tile.rent ?? 0)
+            if (!currentRent && ownerInfo && !tile.mortgaged && !tile.frozen && rentTable.length > 0) {
               if (tile.type === 'STREET') {
                 const idx = hasHotel ? 4 : Math.min(3, Math.max(0, houseCount))
                 currentRent = Number(rentTable[idx] ?? 0) * rentMultiplier
@@ -298,7 +304,7 @@ export default function Board({
 
             return (
               <div
-                className={`board-tile ${corner ? 'corner-tile' : ''} ${edgeClass} ${hasPawns ? 'has-pawns' : ''} ${tile.frozen ? 'tile-frozen' : ''} ${isActiveHere ? 'tile-active' : ''} ${isChance ? 'tile-chance' : ''} ${isChest ? 'tile-chest' : ''} ${isTrail ? 'tile-trail' : ''} ${isTargetable ? 'tile-targetable' : ''} ${isHighlightedOwner ? 'tile-owner-highlight' : ''} ${isSellable ? 'tile-sellable' : ''} ${tileFxClass}`}
+                className={`board-tile ${corner ? 'corner-tile' : ''} ${edgeClass} ${hasPawns ? 'has-pawns' : ''} ${tile.frozen ? 'tile-frozen' : ''} ${isActiveHere ? 'tile-active' : ''} ${isChance ? 'tile-chance' : ''} ${isChest ? 'tile-chest' : ''} ${isJackpot ? 'tile-jackpot' : ''} ${isTrail ? 'tile-trail' : ''} ${isTargetable ? 'tile-targetable' : ''} ${isHighlightedOwner ? 'tile-owner-highlight' : ''} ${isSellable ? 'tile-sellable' : ''} ${tileFxClass}`}
                 style={{
                   gridRow: position.row,
                   gridColumn: position.col,
@@ -324,7 +330,7 @@ export default function Board({
                     }
                   }
                 }}
-                title={`#${tile.index} ${tile.name}${tile.price > 0 ? ` (${formatMoney(tile.price)})` : ''}${ownerInfo ? ` • Chủ: ${ownerInfo.name}` : ''}${currentRent > 0 ? ` • Thuê: ${formatMoney(currentRent)}` : ''}${hasHotel ? ' • Khách sạn' : houseCount > 0 ? ` • ${houseCount} nhà` : ''}`}
+                title={`#${tile.index} ${tile.name}${tile.price > 0 ? ` (${formatMoney(tile.price)})` : ''}${ownerInfo ? ` • Chủ: ${ownerInfo.name}` : ''}${currentRent > 0 ? ` • Thuê: ${formatMoney(currentRent)}` : ''}${hasHotel ? ' • Khách sạn' : houseCount > 0 ? ` • ${houseCount} nhà` : tile.type === 'RAILROAD' && upgradeLevel > 0 ? ` • Ga cấp ${upgradeLevel}` : ''}`}
               >
                 {isStreet && (
                   <div
@@ -341,6 +347,10 @@ export default function Board({
                   <span className="tile-building tile-hotel" title="Khách sạn">
                     KS
                   </span>
+                ) : tile.type === 'RAILROAD' && upgradeLevel > 0 ? (
+                  <span className="tile-building tile-station-lvl" title={`Nhà ga cấp ${upgradeLevel}`}>
+                    G{upgradeLevel}
+                  </span>
                 ) : (
                   houseCount > 0 && (
                     <span className="tile-building tile-houses" title={`${houseCount} nhà`}>
@@ -356,7 +366,13 @@ export default function Board({
                   </span>
                 )}
                 <span className="tile-name">{tile.name}</span>
-                {tile.sub && <small className="tile-sub">{tile.sub}</small>}
+                {isJackpot ? (
+                  <small className="tile-sub">Quỹ {formatCompactMoney(jackpotPool)}</small>
+                ) : tile.type === 'TAX' && tile.taxAmount > 0 ? (
+                  <small className="tile-sub">Thuế {formatCompactMoney(tile.taxAmount)}</small>
+                ) : (
+                  tile.sub && <small className="tile-sub">{tile.sub}</small>
+                )}
                 {tile.price > 0 && (
                   <b className="tile-price">{formatCompactMoney(tile.price)}</b>
                 )}
@@ -472,6 +488,11 @@ export default function Board({
                       Mua đất ({formatCompactMoney(buyPrice)})
                     </button>
                   )}
+                  {canBuyout && (
+                    <button type="button" className="quick-btn quick-buyout" onClick={onBuyout}>
+                      Mua lại ({formatCompactMoney(buyoutPrice)})
+                    </button>
+                  )}
                   {canUpgrade && (
                     <button
                       type="button"
@@ -552,8 +573,12 @@ export default function Board({
           playersHere={getPlayersAtTile(inspectedTile.index)}
           myPlayer={myPlayer}
           rentMultiplier={rentMultiplier}
+          jackpotPool={jackpotPool}
           canBuy={canBuy}
           onBuy={onBuy}
+          canBuyoutThis={Boolean(canBuyout && myPlayer && myPlayer.position === inspectedTile.index)}
+          buyoutPrice={buyoutPrice}
+          onBuyout={onBuyout}
           canUpgradeThis={upgradableSet.has(inspectedTile.index)}
           onUpgradeTile={onUpgradeTile}
           isTargetable={isTargeting && targetableSet.has(inspectedTile.index)}

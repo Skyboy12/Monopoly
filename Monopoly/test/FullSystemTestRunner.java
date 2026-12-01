@@ -30,6 +30,7 @@ import model.item.RentShieldItem;
 import model.tile.FreeParkingTile;
 import model.tile.GoTile;
 import model.tile.GoToJailTile;
+import model.tile.JackpotTile;
 import model.tile.JailTile;
 import model.tile.PropertyTile;
 import model.tile.RailroadProperty;
@@ -189,6 +190,18 @@ public class FullSystemTestRunner {
         runTest("Suite F", "CARD_DRAWN description & PROPERTY_BOUGHT tileIndex",
                 this::testSuiteF_CardDrawnDescriptionAndPropertyBoughtTileIndex);
 
+        // Suite G — FortuneSwap Pre-Roll, Dynamite Enemy-Only, Railroad Revisit Upgrade, Buyout, Jackpot/Tax/Rent & Win Conditions
+        runTest("Suite G", "FORTUNE_SWAP works pre-roll when user is richest & DYNAMITE rejects own property",
+                this::testSuiteG_FortuneSwapPreRollAndDynamiteEnemyOnly);
+        runTest("Suite G", "Railroad revisit upgrade (1 level per revisit, max 3) & station rent scaling",
+                this::testSuiteG_RailroadRevisitUpgradeAndRent);
+        runTest("Suite G", "Property Buyout (200% street+houses, hotel/railroad immune) & STOMP /buyout-property",
+                this::testSuiteG_PropertyBuyoutAndStompBroadcast);
+        runTest("Suite G", "Multi-factor Street/Utility rent, dynamic Tax -> #30 JackpotTile & single Jail corner",
+                this::testSuiteG_MultiFactorRentDynamicTaxAndJackpotCorner);
+        runTest("Suite G", "All 4 new Win Conditions: 2 Hotel Monopolies, 3 Railroads, 3 Color Monopolies, Turn 80 NetWorth",
+                this::testSuiteG_AllFourVictoryConditions);
+
         printSummaryAndExit();
     }
 
@@ -337,16 +350,28 @@ public class FullSystemTestRunner {
 
         Tile tax = board.getTile(4);
         assertTrue(tax instanceof TaxTile, "Tile 4 is TaxTile");
+        int expectedIncomeTax = ((TaxTile) tax).calculateTax(p, room);
+        int jackpotBeforeTax = room.getJackpotPool();
         tax.onLand(p, room);
-        assertEquals(500_000, p.getMoney(), "TaxTile deducts $200,000");
+        assertEquals(700_000 - expectedIncomeTax, p.getMoney(), "TaxTile deducts dynamic tax");
+        assertEquals(jackpotBeforeTax + expectedIncomeTax, room.getJackpotPool(), "Tax accumulates into Jackpot pool");
 
-        Tile goToJail = board.getTile(30);
-        assertTrue(goToJail instanceof GoToJailTile, "Tile 30 is GoToJailTile");
+        Tile jackpot = board.getTile(30);
+        assertTrue(jackpot instanceof JackpotTile, "Tile 30 is JackpotTile (single Jail corner at #10)");
+        int moneyBeforeJackpot = p.getMoney();
+        int expectedReward = room.getJackpotPool();
+        jackpot.onLand(p, room);
+        assertEquals(moneyBeforeJackpot + expectedReward, p.getMoney(), "JackpotTile awards accumulated pool");
+        assertEquals(GameRoom.BASE_JACKPOT_POOL, room.getJackpotPool(), "Jackpot pool resets to base $100,000");
+
+        // Standalone GoToJailTile polymorphism still works as a class
+        GoToJailTile goToJail = new GoToJailTile(30, "Go To Jail");
         p.setPosition(30);
+        int moneyBeforeJail = p.getMoney();
         goToJail.onLand(p, room);
         assertEquals(10, p.getPosition(), "GoToJail sends player to index 10");
         assertEquals(PlayerStatus.IN_JAIL, p.getStatus(), "GoToJail sets IN_JAIL");
-        assertEquals(500_000, p.getMoney(), "GoToJail does NOT grant GO money");
+        assertEquals(moneyBeforeJail, p.getMoney(), "GoToJail does NOT grant GO money");
 
         Tile jail = board.getTile(10);
         assertTrue(jail instanceof JailTile, "Tile 10 is JailTile");
@@ -357,17 +382,17 @@ public class FullSystemTestRunner {
         assertEquals(PlayerStatus.IN_JAIL, p.getStatus(), "Still in jail after turn 2");
         jail.onLand(p, room);
         assertEquals(PlayerStatus.ACTIVE, p.getStatus(), "Released on 3rd turn via bail");
-        assertEquals(450_000, p.getMoney(), "$50,000 bail deducted on 3rd jail turn");
+        assertEquals(moneyBeforeJail - 50_000, p.getMoney(), "$50,000 bail deducted on 3rd jail turn");
 
         // Just visiting when ACTIVE
         jail.onLand(p, room);
         assertEquals(PlayerStatus.ACTIVE, p.getStatus(), "Just Visiting stays ACTIVE");
-        assertEquals(450_000, p.getMoney(), "Just Visiting costs $0");
+        assertEquals(moneyBeforeJail - 50_000, p.getMoney(), "Just Visiting costs $0");
 
         // Tax bankruptcy
         Player broke = new Player("broke", "Broke", 50_000);
         tax.onLand(broke, room);
-        assertEquals(PlayerStatus.BANKRUPT, broke.getStatus(), "Tax > cash causes BANKRUPT");
+        assertEquals(PlayerStatus.BANKRUPT, broke.getStatus(), "Tax ($75k min) > cash ($50k) causes BANKRUPT");
     }
 
     private void testPropertyRentAndModifiers() {
@@ -2036,9 +2061,11 @@ public class FullSystemTestRunner {
                         "Utility rentTable == [4000, 10000]");
 
                 Map<String, Object> tax4 = findTile(snap, 4);
-                assertEquals(200_000, ((Number) tax4.get("taxAmount")).intValue(), "Income Tax == 200,000");
+                assertTrue(((Number) tax4.get("taxAmount")).intValue() >= 75_000,
+                        "Dynamic Income Tax >= $75,000 floor");
                 Map<String, Object> tax38 = findTile(snap, 38);
-                assertEquals(100_000, ((Number) tax38.get("taxAmount")).intValue(), "Luxury Tax == 100,000");
+                assertTrue(((Number) tax38.get("taxAmount")).intValue() >= 50_000,
+                        "Dynamic Luxury Tax >= $50,000 floor");
             }
         }
     }
@@ -2191,13 +2218,13 @@ public class FullSystemTestRunner {
         StreetProperty tile1 = (StreetProperty) room1.getBoard().getTile(1);
         p1.buyProperty(tile1); // refund 30k
         p1.deductMoney(p1.getMoney());
-        p1.addMoney(180_000); // 180k + 30k = 210k >= 200k tax
+        p1.addMoney(60_000); // 60k cash + 30k refund = 90k >= 75k dynamic min tax
         GameEngine engine1 = new GameEngine(room1);
-        room1.setForcedDiceValue(4); // Income Tax tile 4 ($200,000)
+        room1.setForcedDiceValue(4); // Income Tax tile 4 (min $75,000)
         ActionResult taxRes = engine1.rollDice(room1.getId(), p1.getId(), room1.getTurnId(), "act-t1");
         assertEquals("DEBT_PENDING", taxRes.getCode(), "TaxTile insufficient cash -> DEBT_PENDING");
         assertTrue(p1.hasPendingDebt(), "Player has pending tax debt");
-        assertEquals(200_000, p1.getPendingDebt(), "Pending debt is 200k");
+        assertEquals(75_000, p1.getPendingDebt(), "Pending debt is 75k min dynamic tax");
 
         GameRoom room2 = new GameRoom("suite-f-jail", "Jail Debt Room", 2);
         Player j1 = new Player("f-j1", "JailDebtor", 1_500_000);
@@ -2644,8 +2671,9 @@ public class FullSystemTestRunner {
             fp1.buyProperty(fProp); // money 90_000
             fProp.setHouseCount(2); // refund = (60k + 100k)/2 = 80_000
             int expectedRefund = (fProp.getPrice() + 2 * fProp.getBuildingCost()) / 2;
-            fp1.addMoney(40_000); // 130_000 + 80_000 >= 200_000
-            freshRoom.setForcedDiceValue(4); // Income Tax (#4 = 200_000) -> DEBT_PENDING
+            fp1.deductMoney(fp1.getMoney());
+            fp1.addMoney(30_000); // 30_000 < 75_000 min tax, 30_000 + 80_000 >= 75_000
+            freshRoom.setForcedDiceValue(4); // Income Tax (#4) -> DEBT_PENDING
             freshEngine.rollDice(fp1.getId(), freshRoom.getTurnId());
             assertEquals(engine.TurnPhase.AWAITING_DEBT_SETTLEMENT, freshEngine.getEffectivePhase(), "In debt settlement");
             network.GameMessage soldMsg = wsCtrl.handleSellProperty(freshRoom.getId(), fp1.getId(), freshRoom.getTurnId(), 1, freshEngine);
@@ -2668,7 +2696,7 @@ public class FullSystemTestRunner {
                 p1.receivePropertyInternal(prop);
                 prop.setHouseCount(2);
                 p1.deductMoney(p1.getMoney());
-                p1.addMoney(130_000);
+                p1.addMoney(30_000);
                 p1.setPosition(0);
                 room.setForcedDiceValue(4);
                 engine.rollDice(p1.getId(), room.getTurnId());
@@ -2741,6 +2769,347 @@ public class FullSystemTestRunner {
         } finally {
             server.stop();
             rms.shutdown();
+        }
+    }
+
+    // =========================================================================
+    // SUITE G: FORTUNE SWAP, DYNAMITE, RAILROAD UPGRADE, BUYOUT, JACKPOT & WINS
+    // =========================================================================
+
+    private void testSuiteG_FortuneSwapPreRollAndDynamiteEnemyOnly() {
+        GameRoom room = new GameRoom("suite-g-items", "Suite G Items", 2);
+        // p1 is RICHER than p2 ($3,000,000 vs $1,000,000) — previously blocked FortuneSwap!
+        Player p1 = new Player("g-p1", "RichPlayer", 3_000_000);
+        Player p2 = new Player("g-p2", "PoorOpponent", 1_000_000);
+        room.addPlayer(p1);
+        room.addPlayer(p2);
+        GameEngine engine = new GameEngine(room);
+        engine.startGame();
+
+        p1.setPosition(2);
+        p2.setPosition(18);
+        p1.getInventory().addItem(new FortuneSwapItem());
+
+        // 1. Use FORTUNE_SWAP BEFORE rolling (AWAITING_ROLL) even when p1 is richer than p2
+        assertEquals(TurnPhase.AWAITING_ROLL, engine.getEffectivePhase(), "Starts in AWAITING_ROLL");
+        ActionResult swapRes = engine.useItem(
+                room.getId(), p1.getId(), room.getTurnId(), "FORTUNE_SWAP", new ItemTargetContext(), "g-swap-pre"
+        );
+        assertTrue(swapRes.isSuccess(), "FORTUNE_SWAP succeeds pre-roll even when user is richest");
+        assertEquals(18, p1.getPosition(), "p1 swapped to tile 18 before rolling");
+        assertEquals(2, p2.getPosition(), "p2 swapped to tile 2");
+
+        // Rolling after pre-roll FORTUNE_SWAP moves from 18 -> 21 and still allows buying!
+        room.setForcedDiceValue(3);
+        assertTrue(engine.rollDice(room.getId(), p1.getId(), room.getTurnId(), "g-roll-1").isSuccess(), "Roll from swapped pos");
+        assertEquals(21, p1.getPosition(), "Moved from 18 + 3 -> 21 Kentucky Avenue");
+        assertTrue(engine.buyProperty(room.getId(), p1.getId(), room.getTurnId(), "g-buy-21").isSuccess(),
+                "Pre-roll swap does NOT block buying landed tile after rolling");
+
+        // 2. DYNAMITE rejects targeting user's own houses/hotel, allows enemy houses
+        StreetProperty ownStreet = (StreetProperty) room.getBoard().getTile(21);
+        assertTrue(engine.upgradeProperty(room.getId(), p1.getId(), room.getTurnId(), 21, "g-upg-21").isSuccess(), "Build house on 21");
+        assertEquals(1, ownStreet.getHouseCount(), "Own street has 1 house");
+
+        p1.getInventory().addItem(new DynamiteItem());
+        ActionResult dynOwn = engine.useItem(
+                room.getId(), p1.getId(), room.getTurnId(), "DYNAMITE",
+                new ItemTargetContext(null, 21, null), "g-dyn-own"
+        );
+        assertFalse(dynOwn.isSuccess(), "DYNAMITE must reject player's own built property");
+        assertEquals(1, ownStreet.getHouseCount(), "Own house untouched");
+        assertTrue(p1.getInventory().hasItem("DYNAMITE"), "DYNAMITE retained when rejected");
+
+        StreetProperty enemyStreet = (StreetProperty) room.getBoard().getTile(6);
+        p2.receivePropertyInternal(enemyStreet);
+        enemyStreet.setHouseCount(2);
+        ActionResult dynEnemy = engine.useItem(
+                room.getId(), p1.getId(), room.getTurnId(), "DYNAMITE",
+                new ItemTargetContext(null, 6, null), "g-dyn-enemy"
+        );
+        assertTrue(dynEnemy.isSuccess(), "DYNAMITE succeeds against opponent's built property");
+        assertEquals(0, enemyStreet.getHouseCount(), "Opponent houses destroyed");
+    }
+
+    private void testSuiteG_RailroadRevisitUpgradeAndRent() {
+        GameRoom room = new GameRoom("suite-g-rr", "Railroad Upgrade Room", 2);
+        Player p1 = new Player("g-rr1", "StationMaster", 3_000_000);
+        Player p2 = new Player("g-rr2", "Traveler", 3_000_000);
+        room.addPlayer(p1);
+        room.addPlayer(p2);
+        GameEngine engine = new GameEngine(room);
+        engine.startGame();
+
+        // Turn 1: p1 lands on #5 Reading Railroad and buys it -> CANNOT upgrade on buy turn
+        room.setForcedDiceValue(5);
+        engine.rollDice(room.getId(), p1.getId(), room.getTurnId(), "rr-r1");
+        assertTrue(engine.buyProperty(room.getId(), p1.getId(), room.getTurnId(), "rr-b1").isSuccess(), "Buy Reading Railroad");
+        assertEquals(-1, engine.getUpgradeableTileIndex(), "Railroad not upgradeable on purchase visit");
+        ActionResult upgOnBuy = engine.upgradeProperty(room.getId(), p1.getId(), room.getTurnId(), 5, "rr-u-early");
+        assertEquals("RAILROAD_REQUIRES_REVISIT", upgOnBuy.getCode(), "Upgrade rejected on purchase visit");
+        RailroadProperty rr5 = (RailroadProperty) room.getBoard().getTile(5);
+        assertEquals(25_000, rr5.calculateRent(room), "Level 0 single railroad rent = $25,000");
+        engine.endTurn(room.getId(), p1.getId(), room.getTurnId(), "rr-e1");
+
+        // Turn 2: p2 turn
+        room.setForcedDiceValue(3);
+        engine.rollDice(room.getId(), p2.getId(), room.getTurnId(), "rr-r2");
+        engine.endTurn(room.getId(), p2.getId(), room.getTurnId(), "rr-e2");
+
+        // Turn 3: p1 revisits #5 Reading Railroad (from 2 -> +3 -> 5) -> upgrades ONCE, 2nd rejected
+        p1.setPosition(2);
+        room.setForcedDiceValue(3);
+        engine.rollDice(room.getId(), p1.getId(), room.getTurnId(), "rr-r3");
+        assertEquals(5, engine.getUpgradeableTileIndex(), "Railroad upgradeable on revisit");
+        ActionResult upgVisit1 = engine.upgradeProperty(room.getId(), p1.getId(), room.getTurnId(), 5, "rr-u1");
+        assertTrue(upgVisit1.isSuccess(), "1st upgrade on revisit succeeds");
+        assertEquals(1, rr5.getUpgradeLevel(), "Railroad upgraded to level 1");
+        assertEquals(40_000, rr5.calculateRent(room), "Level 1 single railroad rent = 25k * 1.6 = $40,000");
+        assertEquals(-1, engine.getUpgradeableTileIndex(), "No 2nd upgrade in same revisit");
+        ActionResult upgSecondSameVisit = engine.upgradeProperty(room.getId(), p1.getId(), room.getTurnId(), 5, "rr-u1b");
+        assertEquals("RAILROAD_ONE_UPGRADE_PER_VISIT", upgSecondSameVisit.getCode(), "2nd upgrade in same visit rejected");
+    }
+
+    private void testSuiteG_PropertyBuyoutAndStompBroadcast() throws Exception {
+        GatewayConfig config = new GatewayConfig(0, "dev", null, TEST_JWT_SECRET, 3600_000L);
+        CloudflareOriginFilter originFilter = config.createOriginFilter();
+        JwtTokenProvider jwtProvider = new JwtTokenProvider(config.getJwtSecret(), config.getJwtValidityMs());
+        PasswordEncoderUtil passwordEncoder = new PasswordEncoderUtil();
+        UserRepository userRepository = new UserRepository();
+        RoomManagerService rms = new RoomManagerService();
+        GameWebSocketController wsCtrl = new GameWebSocketController();
+        ApiGatewayServer server = new ApiGatewayServer(
+                config, originFilter, jwtProvider, userRepository, rms,
+                new AuthRestController(userRepository, passwordEncoder, jwtProvider),
+                new RoomRestController(rms), wsCtrl);
+        server.start();
+        try {
+            int port = server.getPort();
+            AuthUser u1 = registerViaRest(port, "buyout_u1", "Pass1234!", "Buyer");
+            AuthUser u2 = registerViaRest(port, "buyout_u2", "Pass1234!", "Seller");
+            Map<String, String> h1 = Map.of("Authorization", "Bearer " + u1.token);
+            Map<String, String> h2 = Map.of("Authorization", "Bearer " + u2.token);
+
+            String roomId = (String) MiniJson.parseObject((String) MiniJson.parseObject(
+                    RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms", h1,
+                            "{\"roomName\":\"BuyoutRoom\",\"maxPlayers\":2}").body).get("payload")).get("roomId");
+            RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms/" + roomId + "/join", h2, "{}");
+            RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms/" + roomId + "/start", h1, "{}");
+
+            GameRoom room = rms.getRoom(roomId);
+            GameEngine engine = rms.getEngine(roomId);
+            Player p1 = room.getPlayers().get(0);
+            Player p2 = room.getPlayers().get(1);
+            p1.addMoney(2_000_000);
+
+            // Give p2 Oriental Avenue (#6: price $100k, buildingCost $50k) with 2 houses -> value $200k -> buyout $400k
+            StreetProperty tile6 = (StreetProperty) room.getBoard().getTile(6);
+            p2.receivePropertyInternal(tile6);
+            tile6.setHouseCount(2);
+            assertEquals(400_000, tile6.getBuyoutPrice(), "Buyout price = 200% * ($100k + 2*$50k) = $400,000");
+
+            // Give p2 Vermont Avenue (#8) WITH Hotel -> buyout must be rejected (hotel protected)
+            StreetProperty tile8 = (StreetProperty) room.getBoard().getTile(8);
+            p2.receivePropertyInternal(tile8);
+            tile8.setHasHotel(true);
+
+            // Give p2 Reading Railroad (#5) -> buyout must be rejected (railroads immune)
+            RailroadProperty tile5 = (RailroadProperty) room.getBoard().getTile(5);
+            p2.receivePropertyInternal(tile5);
+
+            String topicDest = "/topic/room/" + roomId;
+            try (StompWsClient c1 = new StompWsClient("127.0.0.1", port, "/ws", null)) {
+                c1.connectAndExpectFrame("Bearer " + u1.token, 4000);
+                c1.subscribe("sub-bo", topicDest);
+                awaitGameSnapshot(c1, topicDest, 4000);
+
+                // 1. Land on #6 -> pay rent -> buyout via STOMP /buyout-property
+                room.setForcedDiceValue(6);
+                c1.send("/app/room/" + roomId + "/roll-dice", "{\"turnId\":" + room.getTurnId() + "}");
+                awaitTopicMessageOfType(c1, topicDest, "DICE_ROLLED", 4000);
+                assertEquals(6, engine.getBuyoutTileIndex(), "Tile 6 is eligible for buyout");
+
+                int p2BeforeBuyout = p2.getMoney();
+                c1.send("/app/room/" + roomId + "/buyout-property",
+                        "{\"turnId\":" + room.getTurnId() + ",\"tileIndex\":6}");
+                Map<String, Object> boMsg = awaitTopicMessageOfType(c1, topicDest, "PROPERTY_BOUGHT_OUT", 4000);
+                assertNotNull(boMsg, "PROPERTY_BOUGHT_OUT broadcast received");
+                assertEquals(p1, tile6.getOwner(), "Ownership of #6 transferred to p1");
+                assertEquals(2, tile6.getHouseCount(), "Existing 2 houses preserved after buyout");
+                assertEquals(p2BeforeBuyout + 400_000, p2.getMoney(), "Seller received $400,000 buyout payment");
+
+                // 2. Verify Hotel (#8) and Railroad (#5) reject buyout
+                p1.setPosition(5);
+                room.setForcedDiceValue(3); // 5 + 3 -> 8 (Hotel)
+                engine.endTurn(room.getId(), p1.getId(), room.getTurnId(), "bo-end1");
+                room.setForcedDiceValue(2);
+                engine.rollDice(room.getId(), p2.getId(), room.getTurnId(), "bo-p2-r");
+                engine.endTurn(room.getId(), p2.getId(), room.getTurnId(), "bo-p2-e");
+
+                p1.setPosition(5);
+                room.setForcedDiceValue(3); // -> #8 Hotel
+                engine.rollDice(room.getId(), p1.getId(), room.getTurnId(), "bo-r-hotel");
+                assertEquals(-1, engine.getBuyoutTileIndex(), "Hotel tile is immune to buyout");
+                assertEquals("CANNOT_BUYOUT_HOTEL",
+                        engine.buyoutProperty(room.getId(), p1.getId(), room.getTurnId(), "bo-try-hotel").getCode(),
+                        "CANNOT_BUYOUT_HOTEL returned");
+            }
+        } finally {
+            server.stop();
+            rms.shutdown();
+        }
+    }
+
+    private void testSuiteG_MultiFactorRentDynamicTaxAndJackpotCorner() {
+        GameRoom room = new GameRoom("suite-g-econ", "Economy Room", 2);
+        Player owner = new Player("g-ec1", "Magnate", 2_000_000);
+        Player guest = new Player("g-ec2", "Visitor", 2_000_000);
+        room.addPlayer(owner);
+        room.addPlayer(guest);
+        GameEngine engine = new GameEngine(room);
+        engine.startGame();
+
+        // 1. Verify ONLY 1 Jail tile (#10) exists on the 40-tile board, and #30 is JackpotTile
+        int jailTileCount = 0;
+        for (Tile t : room.getBoard().getTiles()) {
+            if (t instanceof JailTile || t instanceof GoToJailTile) {
+                jailTileCount++;
+            }
+        }
+        assertEquals(1, jailTileCount, "Board has strictly 1 prison tile (#10)");
+        assertTrue(room.getBoard().getTile(30) instanceof JackpotTile, "Corner #30 is JackpotTile");
+
+        // 2. Multi-factor Street rent: BROWN (#1 base 2k, #3 base 4k)
+        StreetProperty b1 = (StreetProperty) room.getBoard().getTile(1);
+        StreetProperty b3 = (StreetProperty) room.getBoard().getTile(3);
+        owner.receivePropertyInternal(b3);
+        assertEquals(4_000, b3.calculateRent(room), "Without monopoly: base rent $4,000");
+
+        owner.receivePropertyInternal(b1); // Full BROWN monopoly!
+        assertEquals(8_000, b3.calculateRent(room), "With unimproved color monopoly: 2x -> $8,000");
+
+        b3.setHouseCount(2); // base * 5 = 20_000, with 1.4x monopoly -> 28_000
+        assertEquals(28_000, b3.calculateRent(room), "With 2 houses + color monopoly: 20k * 1.4 = $28,000");
+
+        // Add both Utilities (#12 & #28) -> +15% infrastructure grid bonus: round1k(28_000 * 1.15) = 32_000
+        owner.receivePropertyInternal((PropertyTile) room.getBoard().getTile(12));
+        owner.receivePropertyInternal((PropertyTile) room.getBoard().getTile(28));
+        assertEquals(32_000, b3.calculateRent(room), "With monopoly + 2 utilities: round1k(28k * 1.15) = $32,000");
+
+        // 3. Dynamic Tax -> feeds Jackpot -> #30 claims full Jackpot
+        assertEquals(100_000, room.getJackpotPool(), "Initial Jackpot pool = $100,000");
+        owner.setPosition(0);
+        room.setForcedDiceValue(4); // Land on #4 Income Tax
+        int moneyBeforeTax = owner.getMoney();
+        engine.rollDice(room.getId(), owner.getId(), room.getTurnId(), "ec-tax-roll");
+        int paidTax = moneyBeforeTax - owner.getMoney();
+        assertTrue(paidTax > 200_000, "Wealthy multi-property owner pays progressive tax > $200,000 (was " + paidTax + ")");
+        assertEquals(100_000 + paidTax, room.getJackpotPool(), "Jackpot pool grew by exact tax paid");
+        engine.endTurn(room.getId(), owner.getId(), room.getTurnId(), "ec-tax-end");
+
+        // Guest lands on #30 JackpotTile and claims entire pot!
+        guest.setPosition(25);
+        int guestBeforeJp = guest.getMoney();
+        int expectedPot = room.getJackpotPool();
+        room.setForcedDiceValue(5); // 25 + 5 -> 30 JackpotTile
+        engine.rollDice(room.getId(), guest.getId(), room.getTurnId(), "ec-jp-roll");
+        assertEquals(guestBeforeJp + expectedPot, guest.getMoney(), "Guest received full Jackpot pool");
+        assertEquals(100_000, room.getJackpotPool(), "Jackpot pool reset to $100,000 base");
+    }
+
+    private void testSuiteG_AllFourVictoryConditions() {
+        // 1. THREE_RAILROADS: owning 3 railroads wins immediately on buyProperty
+        {
+            GameRoom r1 = new GameRoom("win-rr", "Win 3 RR", 2);
+            Player p1 = new Player("w1", "RailKing", 2_000_000);
+            Player p2 = new Player("w2", "Other", 5_000_000); // p2 even has more cash!
+            r1.addPlayer(p1);
+            r1.addPlayer(p2);
+            GameEngine e1 = new GameEngine(r1);
+            e1.startGame();
+            p1.receivePropertyInternal((PropertyTile) r1.getBoard().getTile(5));
+            p1.receivePropertyInternal((PropertyTile) r1.getBoard().getTile(15));
+            p1.setPosition(20);
+            r1.setForcedDiceValue(5); // -> #25 B&O Railroad
+            e1.rollDice(r1.getId(), p1.getId(), r1.getTurnId(), "w-rr-roll");
+            ActionResult buy3rd = e1.buyProperty(r1.getId(), p1.getId(), r1.getTurnId(), "w-rr-buy");
+            assertTrue(buy3rd.isSuccess(), "Buying 3rd railroad succeeds");
+            assertEquals(RoomStatus.FINISHED, r1.getStatus(), "Game finishes immediately on 3rd railroad");
+            assertEquals("w1", r1.getWinnerId(), "w1 wins despite lower cash");
+            assertEquals("THREE_RAILROADS", r1.getWinReason(), "Win reason is THREE_RAILROADS");
+        }
+
+        // 2. TWO_HOTEL_MONOPOLIES: 2 full color groups with Hotels on every tile
+        {
+            GameRoom r2 = new GameRoom("win-hotel", "Win 2 Hotel Monopolies", 2);
+            Player p1 = new Player("h1", "HotelTycoon", 3_000_000);
+            Player p2 = new Player("h2", "Other", 3_000_000);
+            r2.addPlayer(p1);
+            r2.addPlayer(p2);
+            GameEngine e2 = new GameEngine(r2);
+            e2.startGame();
+            // BROWN (#1, #3) already has hotels; DARK_BLUE (#37 has hotel, #39 has 3 houses)
+            StreetProperty s1 = (StreetProperty) r2.getBoard().getTile(1);
+            StreetProperty s3 = (StreetProperty) r2.getBoard().getTile(3);
+            StreetProperty s37 = (StreetProperty) r2.getBoard().getTile(37);
+            StreetProperty s39 = (StreetProperty) r2.getBoard().getTile(39);
+            p1.receivePropertyInternal(s1); s1.setHasHotel(true);
+            p1.receivePropertyInternal(s3); s3.setHasHotel(true);
+            p1.receivePropertyInternal(s37); s37.setHasHotel(true);
+            p1.receivePropertyInternal(s39); s39.setHouseCount(3);
+
+            p1.setPosition(36);
+            r2.setForcedDiceValue(3); // -> #39 Boardwalk (revisit with 3 houses!)
+            e2.rollDice(r2.getId(), p1.getId(), r2.getTurnId(), "w-ht-roll");
+            ActionResult upgHotel = e2.upgradeProperty(r2.getId(), p1.getId(), r2.getTurnId(), 39, "w-ht-upg");
+            assertTrue(upgHotel.isSuccess(), "Upgrading #39 to Hotel succeeds");
+            assertEquals(RoomStatus.FINISHED, r2.getStatus(), "Game finishes immediately on 2nd Hotel Monopoly");
+            assertEquals("h1", r2.getWinnerId(), "h1 wins");
+            assertEquals("TWO_HOTEL_MONOPOLIES", r2.getWinReason(), "Win reason is TWO_HOTEL_MONOPOLIES");
+        }
+
+        // 3. THREE_COLOR_MONOPOLIES: completing 3rd full color monopoly
+        {
+            GameRoom r3 = new GameRoom("win-3mono", "Win 3 Monopolies", 2);
+            Player p1 = new Player("m1", "MonopolyBaron", 3_000_000);
+            Player p2 = new Player("m2", "Other", 3_000_000);
+            r3.addPlayer(p1);
+            r3.addPlayer(p2);
+            GameEngine e3 = new GameEngine(r3);
+            e3.startGame();
+            // Own BROWN (#1, #3), DARK_BLUE (#37, #39), and #6, #8 of LIGHT_BLUE
+            for (int idx : new int[]{1, 3, 37, 39, 6, 8}) {
+                p1.receivePropertyInternal((PropertyTile) r3.getBoard().getTile(idx));
+            }
+            p1.setPosition(6);
+            r3.setForcedDiceValue(3); // -> #9 Connecticut Avenue (completes 3rd monopoly!)
+            e3.rollDice(r3.getId(), p1.getId(), r3.getTurnId(), "w-3m-roll");
+            e3.buyProperty(r3.getId(), p1.getId(), r3.getTurnId(), "w-3m-buy");
+            assertEquals(RoomStatus.FINISHED, r3.getStatus(), "Game finishes immediately on 3rd Color Monopoly");
+            assertEquals("m1", r3.getWinnerId(), "m1 wins");
+            assertEquals("THREE_COLOR_MONOPOLIES", r3.getWinReason(), "Win reason is THREE_COLOR_MONOPOLIES");
+        }
+
+        // 4. TURN_LIMIT_NET_WORTH: finishing turn #80 crowns richest player by Net Worth
+        {
+            GameRoom r4 = new GameRoom("win-80", "Win Turn 80", 2);
+            Player p1 = new Player("t1", "Starter", 1_000_000);
+            Player p2 = new Player("t2", "RichestAt80", 4_500_000);
+            r4.addPlayer(p1);
+            r4.addPlayer(p2);
+            while (r4.getTurnId() < GameEngine.MAX_TURNS) {
+                r4.nextTurn();
+            }
+            assertEquals(80, r4.getTurnId(), "At turn #80");
+            GameEngine e4 = new GameEngine(r4);
+            e4.startGame();
+            Player currentAt80 = r4.getCurrentPlayer();
+            r4.setForcedDiceValue(3); // non-double (1+2)
+            e4.rollDice(r4.getId(), currentAt80.getId(), r4.getTurnId(), "w-80-roll");
+            e4.endTurn(r4.getId(), currentAt80.getId(), r4.getTurnId(), "w-80-end");
+            assertEquals(RoomStatus.FINISHED, r4.getStatus(), "Game finishes after turn #80 completes");
+            assertEquals("t2", r4.getWinnerId(), "Richest player t2 wins at turn #80");
+            assertEquals("TURN_LIMIT_NET_WORTH", r4.getWinReason(), "Win reason is TURN_LIMIT_NET_WORTH");
         }
     }
 

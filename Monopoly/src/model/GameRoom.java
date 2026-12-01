@@ -13,6 +13,8 @@ import java.util.List;
  * Mọi thao tác đổi lượt chỉ được điều phối từ GameRoom.
  */
 public class GameRoom {
+    public static final int BASE_JACKPOT_POOL = 100_000;
+
     private final String id;
     private final String name;
     private final int maxPlayers;
@@ -24,6 +26,10 @@ public class GameRoom {
     private Dice lastDice;
     private Integer forcedDiceValue;
     private int rentMultiplier = 1;
+    private int jackpotPool = BASE_JACKPOT_POOL;
+    private String winnerId = "";
+    private String winReason = "";
+    private String winReasonLabel = "";
     private final model.event.GameEventManager eventManager;
 
     public GameRoom(String id, String name, int maxPlayers) {
@@ -77,6 +83,40 @@ public class GameRoom {
 
     public synchronized void setRentMultiplier(int rentMultiplier) {
         this.rentMultiplier = rentMultiplier;
+    }
+
+    public synchronized int getJackpotPool() {
+        return jackpotPool;
+    }
+
+    public synchronized void addJackpot(int amount) {
+        if (amount > 0) {
+            this.jackpotPool += amount;
+        }
+    }
+
+    public synchronized int claimJackpot() {
+        int reward = Math.max(BASE_JACKPOT_POOL, this.jackpotPool);
+        this.jackpotPool = BASE_JACKPOT_POOL;
+        return reward;
+    }
+
+    public synchronized String getWinnerId() {
+        return winnerId == null ? "" : winnerId;
+    }
+
+    public synchronized String getWinReason() {
+        return winReason == null ? "" : winReason;
+    }
+
+    public synchronized String getWinReasonLabel() {
+        return winReasonLabel == null ? "" : winReasonLabel;
+    }
+
+    public synchronized void setWinOutcome(String winnerId, String winReason, String winReasonLabel) {
+        this.winnerId = winnerId == null ? "" : winnerId;
+        this.winReason = winReason == null ? "" : winReason;
+        this.winReasonLabel = winReasonLabel == null ? "" : winReasonLabel;
     }
 
     public model.event.GameEventManager getEventManager() {

@@ -3,6 +3,7 @@ package model.item;
 import model.GameRoom;
 import model.Player;
 import model.tile.PropertyTile;
+import model.tile.RailroadProperty;
 import model.tile.StreetProperty;
 import model.tile.Tile;
 
@@ -30,6 +31,9 @@ public class HostileTakeoverItem extends Item {
             StreetProperty sp = (StreetProperty) prop;
             int buildingCost = sp.getBuildingCost();
             buildingValue = sp.isHasHotel() ? (5 * buildingCost) : (sp.getHouseCount() * buildingCost);
+        } else if (prop instanceof RailroadProperty) {
+            RailroadProperty rr = (RailroadProperty) prop;
+            buildingValue = rr.getUpgradeLevel() * rr.getBuildingCost();
         }
         return prop.getPrice() + buildingValue;
     }

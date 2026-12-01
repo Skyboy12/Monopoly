@@ -94,23 +94,56 @@ public class StreetProperty extends PropertyTile {
         }
     }
 
+    public int getBuyoutPrice() {
+        int currentAssetValue = getPrice() + (this.houseCount * getBuildingCost());
+        return currentAssetValue * 2;
+    }
+
+    public boolean canBeBoughtOutBy(model.Player buyer) {
+        return buyer != null
+                && hasOwner()
+                && getOwner() != buyer
+                && !this.hasHotel
+                && !isFrozen();
+    }
+
+    private static int roundToThousand(int value) {
+        return Math.max(1_000, ((value + 500) / 1_000) * 1_000);
+    }
+
     @Override
     public int calculateRent(GameRoom room) {
-        if (getOwner() == null) {
+        if (getOwner() == null || isMortgaged()) {
             return 0;
         }
 
-        // Nếu có khách sạn: tiền thuê gấp 10 lần tiền cơ bản
+        int rent;
         if (this.hasHotel) {
-            return this.baseRent * 10;
+            rent = this.baseRent * 10;
+        } else if (this.houseCount > 0) {
+            rent = this.baseRent * (1 + this.houseCount * 2);
+        } else {
+            rent = this.baseRent;
         }
 
-        // Nếu có nhà (1-4 nhà): tiền thuê tăng dần theo số nhà
-        if (this.houseCount > 0) {
-            return this.baseRent * (1 + this.houseCount * 2);
+        boolean onRoomBoard = (room != null
+                && room.getBoard() != null
+                && room.getBoard().getTile(getIndex()) == this);
+
+        if (onRoomBoard) {
+            boolean monopoly = room.getBoard().hasColorMonopoly(getOwner(), this.colorGroup);
+            if (monopoly) {
+                if (!this.hasHotel && this.houseCount == 0) {
+                    rent = rent * 2;
+                } else {
+                    rent = roundToThousand(Math.round(rent * 1.4f));
+                }
+            }
+            if (getOwner().getUtilityCount() >= 2) {
+                rent = roundToThousand(Math.round(rent * 1.15f));
+            }
         }
 
-        // Đất trống chưa xây nhà
-        return this.baseRent;
+        return rent;
     }
 }

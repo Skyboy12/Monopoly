@@ -656,6 +656,10 @@ public final class WebSocketStompBroker {
                         int tileIndex = SimpleJson.getInt(bodyMap, "tileIndex", -1);
                         yield wsController.handleBuyProperty(roomId, userId, turnId, tileIndex, engine);
                     }
+                    case "buyout-property" -> {
+                        int tileIndex = SimpleJson.getInt(bodyMap, "tileIndex", -1);
+                        yield wsController.handleBuyoutProperty(roomId, userId, turnId, tileIndex, engine);
+                    }
                     case "use-item" -> {
                         String itemId = SimpleJson.getString(bodyMap, "itemId");
                         ItemTargetContext ctx = extractItemContext(bodyMap);
@@ -724,9 +728,6 @@ public final class WebSocketStompBroker {
                         roomId,
                         String.format(Locale.US, "%s gieo được %d + %d = %d%s", actorName, d1, d2, total, suffix)
                 );
-                if ("GAME_FINISHED".equals(code)) {
-                    roomManagerService.appendRoomLog(roomId, "Ván đấu đã kết thúc!");
-                }
             }
             case "PROPERTY_BOUGHT" -> {
                 String ownerId = SimpleJson.getString(payloadMap, "ownerId");
@@ -738,6 +739,24 @@ public final class WebSocketStompBroker {
                         String.format(Locale.US, "%s đã mua %s với giá $%,d.",
                                 actorName,
                                 tileName != null ? tileName : "tài sản",
+                                price)
+                );
+            }
+            case "PROPERTY_BOUGHT_OUT" -> {
+                String ownerId = SimpleJson.getString(payloadMap, "ownerId");
+                String prevOwnerId = SimpleJson.getString(payloadMap, "previousOwnerId");
+                String actorName = resolvePlayerName(roomId, ownerId != null ? ownerId : result.getSenderId());
+                String prevName = (prevOwnerId != null && !prevOwnerId.isBlank())
+                        ? resolvePlayerName(roomId, prevOwnerId)
+                        : "đối thủ";
+                String tileName = SimpleJson.getString(payloadMap, "tileName");
+                int price = SimpleJson.getInt(payloadMap, "price", 0);
+                roomManagerService.appendRoomLog(
+                        roomId,
+                        String.format(Locale.US, "%s đã mua đứt %s từ %s với giá $%,d!",
+                                actorName,
+                                tileName != null ? tileName : "ô đất",
+                                prevName,
                                 price)
                 );
             }
@@ -758,10 +777,14 @@ public final class WebSocketStompBroker {
                 String ownerId = SimpleJson.getString(payloadMap, "ownerId");
                 String actorName = resolvePlayerName(roomId, ownerId != null ? ownerId : result.getSenderId());
                 String tileName = SimpleJson.getString(payloadMap, "tileName");
+                String tileType = SimpleJson.getString(payloadMap, "tileType");
                 int cost = SimpleJson.getInt(payloadMap, "cost", 0);
                 boolean hasHotel = Boolean.TRUE.equals(SimpleJson.getBoolean(payloadMap, "hasHotel"));
                 int houseCount = SimpleJson.getInt(payloadMap, "houseCount", 0);
-                String levelLabel = hasHotel ? "khách sạn" : ("nhà cấp " + houseCount);
+                int upgradeLevel = SimpleJson.getInt(payloadMap, "upgradeLevel", 0);
+                String levelLabel = "RAILROAD".equals(tileType)
+                        ? ("ga cấp " + upgradeLevel)
+                        : (hasHotel ? "khách sạn" : ("nhà cấp " + houseCount));
                 roomManagerService.appendRoomLog(
                         roomId,
                         String.format(Locale.US, "%s đã nâng cấp %s lên %s ($%,d).",
@@ -805,14 +828,11 @@ public final class WebSocketStompBroker {
                             roomId,
                             nextPlayerName + " gieo đôi và được tung thêm lượt!"
                     );
-                } else {
+                } else if (!"FINISHED".equals(roomStatus)) {
                     roomManagerService.appendRoomLog(
                             roomId,
                             String.format("Chuyển lượt sang %s (Turn #%d).", nextPlayerName, newTurnId)
                     );
-                }
-                if ("FINISHED".equals(roomStatus)) {
-                    roomManagerService.appendRoomLog(roomId, "Ván đấu đã kết thúc!");
                 }
             }
             default -> {

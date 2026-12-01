@@ -33,10 +33,15 @@ export default function BoardItemBar({ itemControls }) {
     pendingItem &&
     (pendingItem.id === 'HOSTILE_TAKEOVER' ||
       pendingItem.id === 'DYNAMITE' ||
-      (Array.isArray(targetableTileIndices) && targetableTileIndices.length > 0 && pendingItem.id !== 'MAGIC_DICE' && pendingItem.id !== 'ARREST_WARRANT'))
+      (Array.isArray(targetableTileIndices) &&
+        targetableTileIndices.length > 0 &&
+        pendingItem.id !== 'MAGIC_DICE' &&
+        pendingItem.id !== 'ARREST_WARRANT' &&
+        pendingItem.id !== 'FORTUNE_SWAP'))
 
   const needsDiceInput = pendingItem?.id === 'MAGIC_DICE'
-  const needsPlayerSelect = pendingItem?.id === 'ARREST_WARRANT'
+  const needsPlayerSelect =
+    pendingItem?.id === 'ARREST_WARRANT' || pendingItem?.id === 'FORTUNE_SWAP'
 
   return (
     <div className="board-item-bar" data-testid="board-item-bar">

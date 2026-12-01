@@ -113,9 +113,17 @@ select option{background-color:#0f172a;color:#f8fafc}
 .quick-btn{height:34px;border:0;border-radius:10px;padding:0 11px;font-size:11px;font-weight:800;color:#fff;box-shadow:0 4px 10px rgba(15,23,42,.18);transition:.12s}
 .quick-btn:hover{transform:translateY(-1px)}
 .quick-buy{background:#059669;border-bottom:3px solid #065f46}
+.quick-buyout{background:#e11d48;border-bottom:3px solid #9f1239}
 .quick-upgrade{background:#0284c7;border-bottom:3px solid #075985}
 .quick-bail{background:#d97706;border-bottom:3px solid #92400e}
 .quick-end{background:#4f46e5;border-bottom:3px solid #3730a3}
+.buyout-action.enabled{border-color:rgba(244,63,94,.45);background:rgba(244,63,94,.14)}
+.buyout-action.enabled>div{background:#e11d48;color:#fff}
+.tile-station-lvl{background:#0284c7;color:#fff;font-size:6px;font-weight:800;line-height:1;padding:1px 3px;border-radius:3px;border:1px solid #bae6fd;box-shadow:0 1px 2px rgba(0,0,0,.25)}
+.tile-jackpot{background:linear-gradient(155deg,#fef3c7,#fde68a)!important;border-color:#f59e0b!important}
+.tile-jackpot .tile-sub{color:#b45309;font-weight:800}
+.win-reason-pill{display:inline-flex;align-items:center;gap:5px;margin:4px 0 6px;padding:3px 10px;border-radius:999px;background:rgba(251,191,36,.16);border:1px solid rgba(251,191,36,.42);color:#fde68a;font-size:.72rem;font-weight:700}
+.btn-buyout{background:#e11d48!important;color:#fff!important}
 @media(min-width:961px){.party-layout{gap:12px;align-items:start}.left-panel,.right-panel{position:sticky;top:80px}}
 @media(max-width:960px){.party-layout{grid-template-columns:minmax(0,1fr)}.party-layout>*,.board-stage,.left-panel,.right-panel{min-width:0;width:100%;max-width:100%;box-sizing:border-box}.board-stage{order:1}.right-panel{order:2;gap:10px}.left-panel{order:3}.side-action{height:56px;padding:8px}.game-logs{max-height:165px}}
 

@@ -7,11 +7,14 @@ import model.PlayerStatus;
 import model.RoomStatus;
 import model.event.GameEvent;
 import model.event.GameEventManager;
+import model.item.FortuneSwapItem;
 import model.item.Item;
 import model.item.ItemFactory;
 import model.item.ItemTargetContext;
 import model.item.ItemTriggerPhase;
+import model.tile.JackpotTile;
 import model.tile.PropertyTile;
+import model.tile.RailroadProperty;
 import model.tile.StreetProperty;
 import model.tile.Tile;
 
@@ -33,6 +36,8 @@ import java.util.function.Consumer;
  */
 public class GameEngine {
 
+    public static final int MAX_TURNS = 80;
+
     private final GameRoom room;
     private TurnPhase currentPhase;
 
@@ -40,6 +45,8 @@ public class GameEngine {
     private boolean swappedPositionThisTurn = false;
     private int landedTileIndex = -1;
     private int landedHouseCount = 0;
+    private boolean landedOwnedAtArrival = false;
+    private int upgradesCountThisVisit = 0;
     private boolean upgradedThisTurn = false;
 
     // Thông tin khi Bot tiếp quản do timeout.
@@ -93,17 +100,50 @@ public class GameEngine {
                 return -1;
             }
             Tile tile = room.getBoard().getTile(pos);
+            if (tile instanceof StreetProperty) {
+                StreetProperty street = (StreetProperty) tile;
+                if (street.getOwner() != player || street.isMortgaged() || street.isHasHotel()) {
+                    return -1;
+                }
+                if (street.getHouseCount() >= 3 && landedHouseCount < 3) {
+                    return -1;
+                }
+                return pos;
+            }
+            if (tile instanceof RailroadProperty) {
+                RailroadProperty rr = (RailroadProperty) tile;
+                if (rr.getOwner() != player
+                        || rr.isMortgaged()
+                        || rr.getUpgradeLevel() >= RailroadProperty.MAX_UPGRADE_LEVEL
+                        || !landedOwnedAtArrival
+                        || upgradesCountThisVisit >= 1) {
+                    return -1;
+                }
+                return pos;
+            }
+            return -1;
+        }
+    }
+
+    public synchronized int getBuyoutTileIndex() {
+        synchronized (room) {
+            if (getActionPhase() != TurnPhase.AWAITING_DECISION) {
+                return -1;
+            }
+            Player player = room.getCurrentPlayer();
+            if (player == null || player.getStatus() != PlayerStatus.ACTIVE || swappedPositionThisTurn) {
+                return -1;
+            }
+            int pos = player.getPosition();
+            if (pos != landedTileIndex) {
+                return -1;
+            }
+            Tile tile = room.getBoard().getTile(pos);
             if (!(tile instanceof StreetProperty)) {
                 return -1;
             }
             StreetProperty street = (StreetProperty) tile;
-            if (street.getOwner() != player || street.isMortgaged() || street.isHasHotel()) {
-                return -1;
-            }
-            if (street.getHouseCount() >= 3 && landedHouseCount < 3) {
-                return -1;
-            }
-            return pos;
+            return street.canBeBoughtOutBy(player) ? pos : -1;
         }
     }
 
@@ -263,6 +303,12 @@ public class GameEngine {
             currentPhase = TurnPhase.AWAITING_ROLL;
             consecutiveDoubles = 0;
             swappedPositionThisTurn = false;
+            landedTileIndex = -1;
+            landedHouseCount = 0;
+            landedOwnedAtArrival = false;
+            upgradesCountThisVisit = 0;
+            upgradedThisTurn = false;
+            room.setWinOutcome("", "", "");
             clearBotControl();
 
             emit(
@@ -514,9 +560,12 @@ public class GameEngine {
                 }
 
                 landedTileIndex = tile.getIndex();
+                landedOwnedAtArrival = (tile instanceof PropertyTile)
+                        && ((PropertyTile) tile).getOwner() == player;
                 landedHouseCount = (tile instanceof StreetProperty)
                         ? ((StreetProperty) tile).getHouseCount()
                         : 0;
+                upgradesCountThisVisit = 0;
 
                 emit(
                         EngineEvent.Type.TILE_RESOLVED,
@@ -671,12 +720,142 @@ public class GameEngine {
                                 "price", String.valueOf(property.getPrice())
                         )
                 );
+                if (checkGameFinished()) {
+                    return save(result(true, "BUY_PROPERTY", actionId,
+                            "GAME_FINISHED", "Mua tài sản và đạt điều kiện chiến thắng!",
+                            playerId, turnId));
+                }
             }
 
             return save(result(success, "BUY_PROPERTY", actionId,
                     success ? "OK" : "PURCHASE_FAILED",
                     success ? "Mua tài sản thành công."
                             : "Mua tài sản thất bại.",
+                    playerId, turnId));
+        }
+    }
+
+    // ================= BUYOUT PROPERTY =================
+
+    public synchronized boolean buyoutProperty(String playerId, int turnId) {
+        return buyoutPropertyInternal(
+                room.getId(), playerId, turnId, newId(), false
+        ).isSuccess();
+    }
+
+    public synchronized ActionResult buyoutProperty(
+            String roomId, String playerId, int turnId, String actionId) {
+        return buyoutPropertyInternal(
+                roomId, playerId, turnId, actionId, true
+        );
+    }
+
+    private ActionResult buyoutPropertyInternal(
+            String roomId,
+            String playerId,
+            int turnId,
+            String actionId,
+            boolean humanAction) {
+
+        synchronized (room) {
+            ActionResult old = findDuplicate(
+                    "BUYOUT_PROPERTY", roomId, playerId, turnId, actionId
+            );
+            if (old != null) {
+                return old;
+            }
+
+            ActionResult invalid = validateBase(
+                    roomId, playerId, turnId, "BUYOUT_PROPERTY", actionId
+            );
+            if (invalid != null) {
+                return save(invalid);
+            }
+
+            Player player = room.getCurrentPlayer();
+            if (humanAction && player.isBot()) {
+                return save(result(false, "BUYOUT_PROPERTY", actionId,
+                        "BOT_CONTROLLED", "Lượt này do Bot điều khiển.",
+                        playerId, turnId));
+            }
+
+            if (getActionPhase() != TurnPhase.AWAITING_DECISION
+                    || player.getStatus() != PlayerStatus.ACTIVE) {
+                return save(result(false, "BUYOUT_PROPERTY", actionId,
+                        "INVALID_PHASE", "Chỉ có thể mua lại đất trong pha quyết định.",
+                        playerId, turnId));
+            }
+
+            if (swappedPositionThisTurn || player.getPosition() != landedTileIndex) {
+                return save(result(false, "BUYOUT_PROPERTY", actionId,
+                        "NOT_ON_TILE", "Chỉ có thể mua lại ô đất mà bạn vừa đáp xuống.",
+                        playerId, turnId));
+            }
+
+            Tile tile = room.getBoard().getTile(player.getPosition());
+            if (!(tile instanceof StreetProperty)) {
+                return save(result(false, "BUYOUT_PROPERTY", actionId,
+                        "NOT_BUYOUT_ELIGIBLE", "Chỉ có thể mua đứt đất phố (không áp dụng cho Nhà ga / Tiện ích).",
+                        playerId, turnId));
+            }
+
+            StreetProperty street = (StreetProperty) tile;
+            if (!street.hasOwner() || street.getOwner() == player) {
+                return save(result(false, "BUYOUT_PROPERTY", actionId,
+                        "NOT_OPPONENT_PROPERTY", "Ô đất này không thuộc sở hữu của đối thủ.",
+                        playerId, turnId));
+            }
+
+            if (street.isHasHotel()) {
+                return save(result(false, "BUYOUT_PROPERTY", actionId,
+                        "CANNOT_BUYOUT_HOTEL", "Ô đất đã xây Khách sạn được bảo hộ, không thể mua đứt.",
+                        playerId, turnId));
+            }
+
+            if (street.isFrozen()) {
+                return save(result(false, "BUYOUT_PROPERTY", actionId,
+                        "TILE_FROZEN", "Ô đất đang đóng băng, không thể giao dịch.",
+                        playerId, turnId));
+            }
+
+            int buyoutPrice = street.getBuyoutPrice();
+            if (player.getMoney() < buyoutPrice) {
+                return save(result(false, "BUYOUT_PROPERTY", actionId,
+                        "NOT_ENOUGH_MONEY", "Không đủ tiền để mua đứt ô đất này.",
+                        playerId, turnId));
+            }
+
+            if (humanAction) {
+                reclaimHumanControl(player, turnId);
+            }
+
+            Player previousOwner = street.getOwner();
+            if (!player.pay(buyoutPrice, previousOwner)) {
+                return save(result(false, "BUYOUT_PROPERTY", actionId,
+                        "PAYMENT_FAILED", "Thanh toán tiền mua đứt thất bại.",
+                        playerId, turnId));
+            }
+
+            street.setMortgaged(false);
+            previousOwner.transferProperty(street, player);
+            landedHouseCount = street.getHouseCount();
+
+            Map<String, String> buyoutData = new HashMap<>();
+            buyoutData.put("tileIndex", String.valueOf(street.getIndex()));
+            buyoutData.put("tileName", street.getName());
+            buyoutData.put("price", String.valueOf(buyoutPrice));
+            buyoutData.put("previousOwnerId", previousOwner.getId());
+            buyoutData.put("houseCount", String.valueOf(street.getHouseCount()));
+            emit(EngineEvent.Type.PROPERTY_BOUGHT_OUT, player, turnId, buyoutData);
+
+            if (checkGameFinished()) {
+                return save(result(true, "BUYOUT_PROPERTY", actionId,
+                        "GAME_FINISHED", "Mua đứt tài sản và đạt điều kiện chiến thắng!",
+                        playerId, turnId));
+            }
+
+            return save(result(true, "BUYOUT_PROPERTY", actionId,
+                    "OK", "Đã mua đứt ô đất thành công.",
                     playerId, turnId));
         }
     }
@@ -874,6 +1053,14 @@ public class GameEngine {
                         playerId, turnId));
             }
 
+            String resolvedTargetPlayerId = (context != null) ? context.getTargetPlayerId() : null;
+            if ("FORTUNE_SWAP".equals(item.getId()) && item instanceof FortuneSwapItem) {
+                Player swapTarget = ((FortuneSwapItem) item).resolveTargetOpponent(player, room, context);
+                if (swapTarget != null) {
+                    resolvedTargetPlayerId = swapTarget.getId();
+                }
+            }
+
             if (!item.applyEffect(player, room, context)) {
                 return save(result(false, "USE_ITEM", actionId,
                         "ITEM_EFFECT_FAILED", "Kích hoạt vật phẩm thất bại.",
@@ -895,10 +1082,10 @@ public class GameEngine {
             Map<String, String> itemData = new HashMap<>();
             itemData.put("itemId", item.getId());
             itemData.put("itemName", item.getName());
+            if (resolvedTargetPlayerId != null && !resolvedTargetPlayerId.isBlank()) {
+                itemData.put("targetPlayerId", resolvedTargetPlayerId);
+            }
             if (context != null) {
-                if (context.getTargetPlayerId() != null && !context.getTargetPlayerId().isBlank()) {
-                    itemData.put("targetPlayerId", context.getTargetPlayerId());
-                }
                 if (context.getTargetTileIndex() != null) {
                     itemData.put("targetTileIndex", String.valueOf(context.getTargetTileIndex()));
                 }
@@ -913,6 +1100,12 @@ public class GameEngine {
                     turnId,
                     itemData
             );
+
+            if (checkGameFinished()) {
+                return save(result(true, "USE_ITEM", actionId,
+                        "GAME_FINISHED", "Sử dụng vật phẩm và đạt điều kiện chiến thắng!",
+                        playerId, turnId));
+            }
 
             return save(result(true, "USE_ITEM", actionId,
                     "OK", "Đã sử dụng vật phẩm.",
@@ -982,66 +1175,125 @@ public class GameEngine {
             }
 
             Tile tile = room.getBoard().getTile(tileIndex);
-            if (!(tile instanceof StreetProperty)) {
-                return save(result(false, "UPGRADE_PROPERTY", actionId,
-                        "NOT_STREET_PROPERTY", "Ô chỉ định không phải đất ở.",
+            if (tile instanceof StreetProperty) {
+                StreetProperty street = (StreetProperty) tile;
+                if (street.getOwner() != player) {
+                    return save(result(false, "UPGRADE_PROPERTY", actionId,
+                            "NOT_OWNER", "Bạn không sở hữu ô đất này.",
+                            playerId, turnId));
+                }
+                if (street.isHasHotel()) {
+                    return save(result(false, "UPGRADE_PROPERTY", actionId,
+                            "MAX_LEVEL", "Ô đất đã đạt cấp độ tối đa (Khách sạn).",
+                            playerId, turnId));
+                }
+                if (street.isMortgaged()) {
+                    return save(result(false, "UPGRADE_PROPERTY", actionId,
+                            "CANNOT_UPGRADE", "Ô đất đang thế chấp, không thể nâng cấp.",
+                            playerId, turnId));
+                }
+                if (street.getHouseCount() >= 3 && landedHouseCount < 3) {
+                    return save(result(false, "UPGRADE_PROPERTY", actionId,
+                            "HOTEL_REQUIRES_REVISIT", "Cần quay lại ô đất này ở lượt sau để nâng cấp lên Khách sạn.",
+                            playerId, turnId));
+                }
+
+                int cost = street.getBuildingCost();
+                if (!player.deductMoney(cost)) {
+                    return save(result(false, "UPGRADE_PROPERTY", actionId,
+                            "NOT_ENOUGH_MONEY", "Không đủ tiền để nâng cấp công trình.",
+                            playerId, turnId));
+                }
+
+                if (humanAction) {
+                    reclaimHumanControl(player, turnId);
+                }
+
+                street.upgradeBuilding();
+                upgradedThisTurn = true;
+                upgradesCountThisVisit++;
+
+                Map<String, String> upgData = new HashMap<>();
+                upgData.put("tileIndex", String.valueOf(street.getIndex()));
+                upgData.put("tileName", street.getName());
+                upgData.put("tileType", "STREET");
+                upgData.put("cost", String.valueOf(cost));
+                upgData.put("houseCount", String.valueOf(street.getHouseCount()));
+                upgData.put("hasHotel", String.valueOf(street.isHasHotel()));
+                upgData.put("upgradeLevel", "0");
+                emit(EngineEvent.Type.PROPERTY_UPGRADED, player, turnId, upgData);
+
+                if (checkGameFinished()) {
+                    return save(result(true, "UPGRADE_PROPERTY", actionId,
+                            "GAME_FINISHED", "Nâng cấp Khách sạn và đạt điều kiện chiến thắng!",
+                            playerId, turnId));
+                }
+
+                return save(result(true, "UPGRADE_PROPERTY", actionId,
+                        "OK", "Nâng cấp công trình thành công.",
                         playerId, turnId));
             }
 
-            StreetProperty street = (StreetProperty) tile;
-            if (street.getOwner() != player) {
-                return save(result(false, "UPGRADE_PROPERTY", actionId,
-                        "NOT_OWNER", "Bạn không sở hữu ô đất này.",
+            if (tile instanceof RailroadProperty) {
+                RailroadProperty rr = (RailroadProperty) tile;
+                if (rr.getOwner() != player) {
+                    return save(result(false, "UPGRADE_PROPERTY", actionId,
+                            "NOT_OWNER", "Bạn không sở hữu Nhà ga này.",
+                            playerId, turnId));
+                }
+                if (rr.getUpgradeLevel() >= RailroadProperty.MAX_UPGRADE_LEVEL) {
+                    return save(result(false, "UPGRADE_PROPERTY", actionId,
+                            "MAX_LEVEL", "Nhà ga đã đạt cấp độ tối đa (Cấp " + RailroadProperty.MAX_UPGRADE_LEVEL + ").",
+                            playerId, turnId));
+                }
+                if (rr.isMortgaged()) {
+                    return save(result(false, "UPGRADE_PROPERTY", actionId,
+                            "CANNOT_UPGRADE", "Nhà ga đang thế chấp, không thể nâng cấp.",
+                            playerId, turnId));
+                }
+                if (!landedOwnedAtArrival) {
+                    return save(result(false, "UPGRADE_PROPERTY", actionId,
+                            "RAILROAD_REQUIRES_REVISIT", "Cần quay lại Nhà ga ở lượt sau để nâng cấp.",
+                            playerId, turnId));
+                }
+                if (upgradesCountThisVisit >= 1) {
+                    return save(result(false, "UPGRADE_PROPERTY", actionId,
+                            "RAILROAD_ONE_UPGRADE_PER_VISIT", "Nhà ga chỉ được nâng cấp 1 lần mỗi lần ghé lại.",
+                            playerId, turnId));
+                }
+
+                int cost = rr.getBuildingCost();
+                if (!player.deductMoney(cost)) {
+                    return save(result(false, "UPGRADE_PROPERTY", actionId,
+                            "NOT_ENOUGH_MONEY", "Không đủ tiền để nâng cấp Nhà ga.",
+                            playerId, turnId));
+                }
+
+                if (humanAction) {
+                    reclaimHumanControl(player, turnId);
+                }
+
+                rr.upgradeStation();
+                upgradedThisTurn = true;
+                upgradesCountThisVisit++;
+
+                Map<String, String> upgData = new HashMap<>();
+                upgData.put("tileIndex", String.valueOf(rr.getIndex()));
+                upgData.put("tileName", rr.getName());
+                upgData.put("tileType", "RAILROAD");
+                upgData.put("cost", String.valueOf(cost));
+                upgData.put("houseCount", "0");
+                upgData.put("hasHotel", "false");
+                upgData.put("upgradeLevel", String.valueOf(rr.getUpgradeLevel()));
+                emit(EngineEvent.Type.PROPERTY_UPGRADED, player, turnId, upgData);
+
+                return save(result(true, "UPGRADE_PROPERTY", actionId,
+                        "OK", "Nâng cấp Nhà ga thành công.",
                         playerId, turnId));
             }
 
-            if (street.isHasHotel()) {
-                return save(result(false, "UPGRADE_PROPERTY", actionId,
-                        "MAX_LEVEL", "Ô đất đã đạt cấp độ tối đa (Khách sạn).",
-                        playerId, turnId));
-            }
-
-            if (street.isMortgaged()) {
-                return save(result(false, "UPGRADE_PROPERTY", actionId,
-                        "CANNOT_UPGRADE", "Ô đất đang thế chấp, không thể nâng cấp.",
-                        playerId, turnId));
-            }
-
-            if (street.getHouseCount() >= 3 && landedHouseCount < 3) {
-                return save(result(false, "UPGRADE_PROPERTY", actionId,
-                        "HOTEL_REQUIRES_REVISIT", "Cần quay lại ô đất này ở lượt sau để nâng cấp lên Khách sạn.",
-                        playerId, turnId));
-            }
-
-            int cost = street.getBuildingCost();
-            if (!player.deductMoney(cost)) {
-                return save(result(false, "UPGRADE_PROPERTY", actionId,
-                        "NOT_ENOUGH_MONEY", "Không đủ tiền để nâng cấp công trình.",
-                        playerId, turnId));
-            }
-
-            if (humanAction) {
-                reclaimHumanControl(player, turnId);
-            }
-
-            street.upgradeBuilding();
-            upgradedThisTurn = true;
-
-            emit(
-                    EngineEvent.Type.PROPERTY_UPGRADED,
-                    player,
-                    turnId,
-                    Map.of(
-                            "tileIndex", String.valueOf(street.getIndex()),
-                            "tileName", street.getName(),
-                            "cost", String.valueOf(cost),
-                            "houseCount", String.valueOf(street.getHouseCount()),
-                            "hasHotel", String.valueOf(street.isHasHotel())
-                    )
-            );
-
-            return save(result(true, "UPGRADE_PROPERTY", actionId,
-                    "OK", "Nâng cấp công trình thành công.",
+            return save(result(false, "UPGRADE_PROPERTY", actionId,
+                    "NOT_UPGRADEABLE_PROPERTY", "Ô chỉ định không hỗ trợ nâng cấp.",
                     playerId, turnId));
         }
     }
@@ -1256,6 +1508,8 @@ public class GameEngine {
             swappedPositionThisTurn = false;
             landedTileIndex = -1;
             landedHouseCount = 0;
+            landedOwnedAtArrival = false;
+            upgradesCountThisVisit = 0;
             upgradedThisTurn = false;
             setActionPhase(TurnPhase.AWAITING_ROLL);
 
@@ -1285,6 +1539,17 @@ public class GameEngine {
             return;
         }
 
+        if (room.getTurnId() >= MAX_TURNS) {
+            Player richest = findRichestActivePlayer();
+            finishGameWithWinner(
+                    richest,
+                    "TURN_LIMIT_NET_WORTH",
+                    "Dẫn đầu tổng tài sản sau " + MAX_TURNS + " lượt",
+                    countNonBankruptPlayers()
+            );
+            return;
+        }
+
         clearBotControl();
 
         room.nextTurn();
@@ -1293,6 +1558,8 @@ public class GameEngine {
         swappedPositionThisTurn = false;
         landedTileIndex = -1;
         landedHouseCount = 0;
+        landedOwnedAtArrival = false;
+        upgradesCountThisVisit = 0;
         upgradedThisTurn = false;
         room.setLastDice(null);
         currentPhase = TurnPhase.AWAITING_ROLL;
@@ -1355,6 +1622,9 @@ public class GameEngine {
             StreetProperty sp = (StreetProperty) p;
             int cost = sp.getBuildingCost();
             buildingValue = sp.isHasHotel() ? 5 * cost : sp.getHouseCount() * cost;
+        } else if (p instanceof RailroadProperty) {
+            RailroadProperty rr = (RailroadProperty) p;
+            buildingValue = rr.getUpgradeLevel() * rr.getBuildingCost();
         }
         return (p.getPrice() + buildingValue) / 2;
     }
@@ -1403,6 +1673,8 @@ public class GameEngine {
                 StreetProperty sp = (StreetProperty) property;
                 sp.setHouseCount(0);
                 sp.setHasHotel(false);
+            } else if (property instanceof RailroadProperty) {
+                ((RailroadProperty) property).setUpgradeLevel(0);
             }
             property.setMortgaged(false);
             player.transferProperty(property, null);
@@ -1424,6 +1696,9 @@ public class GameEngine {
                     player.pay(debt, creditor);
                 } else {
                     player.deductMoney(debt);
+                    if (!isBail) {
+                        room.addJackpot(debt);
+                    }
                 }
                 player.clearDebt();
                 if (isBail) {
@@ -1737,6 +2012,79 @@ public class GameEngine {
 
     // ================= CHECK GAME FINISHED =================
 
+    private int countNonBankruptPlayers() {
+        int count = 0;
+        for (Player player : room.getPlayers()) {
+            if (player.getStatus() != PlayerStatus.BANKRUPT) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private Player findRichestActivePlayer() {
+        Player richest = null;
+        int bestNetWorth = Integer.MIN_VALUE;
+        int bestCash = Integer.MIN_VALUE;
+        for (Player player : room.getPlayers()) {
+            if (player.getStatus() == PlayerStatus.BANKRUPT) {
+                continue;
+            }
+            int nw = player.getNetWorth();
+            int cash = player.getMoney();
+            if (nw > bestNetWorth || (nw == bestNetWorth && cash > bestCash)) {
+                bestNetWorth = nw;
+                bestCash = cash;
+                richest = player;
+            }
+        }
+        return richest;
+    }
+
+    private void finishGameWithWinner(
+            Player winner,
+            String winReason,
+            String winReasonLabel,
+            int activePlayers) {
+        String winnerId = (winner != null) ? winner.getId() : "";
+        room.setWinOutcome(winnerId, winReason, winReasonLabel);
+        room.setStatus(RoomStatus.FINISHED);
+        currentPhase = TurnPhase.FINISHED;
+        clearBotControl();
+
+        Map<String, String> finishData = new LinkedHashMap<>();
+        finishData.put("remainingPlayers", String.valueOf(activePlayers));
+        finishData.put("winnerId", room.getWinnerId());
+        finishData.put("winReason", room.getWinReason());
+        finishData.put("winReasonLabel", room.getWinReasonLabel());
+
+        emit(
+                EngineEvent.Type.GAME_FINISHED,
+                winner != null ? winner : room.getCurrentPlayer(),
+                room.getTurnId(),
+                finishData
+        );
+    }
+
+    private boolean checkInstantWinForPlayer(Player player, int activePlayers) {
+        if (player == null || player.getStatus() == PlayerStatus.BANKRUPT) {
+            return false;
+        }
+        if (room.getBoard().countFullHotelMonopolies(player) >= 2) {
+            finishGameWithWinner(player, "TWO_HOTEL_MONOPOLIES", "Đạt 2 Bộ màu toàn Khách sạn", activePlayers);
+            return true;
+        }
+        if (player.getRailroadCount() >= 3) {
+            finishGameWithWinner(player, "THREE_RAILROADS", "Chiếm lĩnh 3 Nhà ga", activePlayers);
+            return true;
+        }
+        if (room.getBoard().countColorMonopolies(player) >= 3) {
+            finishGameWithWinner(player, "THREE_COLOR_MONOPOLIES", "Độc quyền 3 Bộ màu", activePlayers);
+            return true;
+        }
+        return false;
+    }
+
     private boolean checkGameFinished() {
 
         if (room.getStatus() != RoomStatus.PLAYING) {
@@ -1744,28 +2092,32 @@ public class GameEngine {
         }
 
         int activePlayers = 0;
+        Player lastStanding = null;
 
         for (Player player : room.getPlayers()) {
             if (player.getStatus() != PlayerStatus.BANKRUPT) {
                 activePlayers++;
+                lastStanding = player;
+            }
+        }
+
+        Player current = room.getCurrentPlayer();
+        if (checkInstantWinForPlayer(current, activePlayers)) {
+            return true;
+        }
+        for (Player player : room.getPlayers()) {
+            if (player != current && checkInstantWinForPlayer(player, activePlayers)) {
+                return true;
             }
         }
 
         if (activePlayers <= 1) {
-
-            room.setStatus(RoomStatus.FINISHED);
-            currentPhase = TurnPhase.FINISHED;
-
-            clearBotControl();
-
-            emit(
-                    EngineEvent.Type.GAME_FINISHED,
-                    room.getCurrentPlayer(),
-                    room.getTurnId(),
-                    Map.of("remainingPlayers",
-                            String.valueOf(activePlayers))
+            finishGameWithWinner(
+                    lastStanding != null ? lastStanding : current,
+                    "LAST_PLAYER_STANDING",
+                    "Trụ vững cuối cùng",
+                    activePlayers
             );
-
             return true;
         }
 
@@ -1808,7 +2160,18 @@ public class GameEngine {
                 taxData.put("tileIndex", String.valueOf(tile.getIndex()));
                 taxData.put("tileName", tile.getName());
                 taxData.put("amount", String.valueOf(-moneyDelta));
+                taxData.put("jackpotPool", String.valueOf(room.getJackpotPool()));
                 emit(EngineEvent.Type.TAX_PAID, player, turnId, taxData);
+            }
+        } else if (tile instanceof JackpotTile) {
+            JackpotTile jt = (JackpotTile) tile;
+            if (jt.getLastClaimedAmount() > 0 && moneyDelta > 0) {
+                Map<String, String> jpData = new HashMap<>();
+                jpData.put("tileIndex", String.valueOf(tile.getIndex()));
+                jpData.put("tileName", tile.getName());
+                jpData.put("amount", String.valueOf(jt.getLastClaimedAmount()));
+                jpData.put("jackpotPool", String.valueOf(room.getJackpotPool()));
+                emit(EngineEvent.Type.JACKPOT_CLAIMED, player, turnId, jpData);
             }
         } else if (tile instanceof model.tile.CardTile) {
             model.tile.CardTile cardTile = (model.tile.CardTile) tile;
@@ -1956,6 +2319,7 @@ public class GameEngine {
             DICE_ROLLED,
             TILE_RESOLVED,
             PROPERTY_BOUGHT,
+            PROPERTY_BOUGHT_OUT,
             PLAYER_SENT_TO_JAIL,
             BAIL_PAID,
             ITEM_USED,
@@ -1974,6 +2338,7 @@ public class GameEngine {
             PLAYER_BANKRUPT,
             RENT_PAID,
             TAX_PAID,
+            JACKPOT_CLAIMED,
             CARD_DRAWN
         }
 

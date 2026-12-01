@@ -7,6 +7,7 @@ import model.Player;
 import model.PlayerStatus;
 import model.RoomStatus;
 import model.tile.PropertyTile;
+import model.tile.RailroadProperty;
 import model.tile.StreetProperty;
 import model.tile.Tile;
 
@@ -109,10 +110,29 @@ public class DefaultBotStrategy implements BotStrategy {
                     Tile currentTile = room.getBoard().getTile(player.getPosition());
                     if (currentTile instanceof PropertyTile) {
                         PropertyTile property = (PropertyTile) currentTile;
-                        if (!property.hasOwner() && player.getMoney() >= 3L * property.getPrice()) {
+                        boolean instantWinRailroad = (property instanceof RailroadProperty)
+                                && player.getRailroadCount() >= 2
+                                && player.getMoney() >= property.getPrice();
+                        if (!property.hasOwner() && (instantWinRailroad || player.getMoney() >= 3L * property.getPrice())) {
                             if (engine.buyProperty(playerId, turnId)) {
+                                if (room.getStatus() != RoomStatus.PLAYING) {
+                                    return;
+                                }
                                 if (!sleepQuietly(botStepDelayMs)) {
                                     return;
+                                }
+                            }
+                        } else if (property instanceof StreetProperty && engine.getBuyoutTileIndex() >= 0) {
+                            StreetProperty street = (StreetProperty) property;
+                            int buyoutPrice = street.getBuyoutPrice();
+                            if (player.getMoney() >= 3L * buyoutPrice) {
+                                if (engine.buyoutProperty(playerId, turnId)) {
+                                    if (room.getStatus() != RoomStatus.PLAYING) {
+                                        return;
+                                    }
+                                    if (!sleepQuietly(botStepDelayMs)) {
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -122,15 +142,27 @@ public class DefaultBotStrategy implements BotStrategy {
                     int upgradeTileIndex;
                     while (upgrades < 3 && (upgradeTileIndex = engine.getUpgradeableTileIndex()) >= 0) {
                         Tile upgradeTile = room.getBoard().getTile(upgradeTileIndex);
-                        if (!(upgradeTile instanceof StreetProperty)) {
+                        if (upgradeTile instanceof StreetProperty) {
+                            StreetProperty street = (StreetProperty) upgradeTile;
+                            if (player.getMoney() < 4L * street.getBuildingCost()) {
+                                break;
+                            }
+                            if (!engine.upgradeProperty(playerId, turnId, street.getIndex())) {
+                                break;
+                            }
+                        } else if (upgradeTile instanceof RailroadProperty) {
+                            RailroadProperty rr = (RailroadProperty) upgradeTile;
+                            if (player.getMoney() < 3L * rr.getBuildingCost()) {
+                                break;
+                            }
+                            if (!engine.upgradeProperty(playerId, turnId, rr.getIndex())) {
+                                break;
+                            }
+                        } else {
                             break;
                         }
-                        StreetProperty street = (StreetProperty) upgradeTile;
-                        if (player.getMoney() < 4L * street.getBuildingCost()) {
-                            break;
-                        }
-                        if (!engine.upgradeProperty(playerId, turnId, street.getIndex())) {
-                            break;
+                        if (room.getStatus() != RoomStatus.PLAYING) {
+                            return;
                         }
                         upgrades++;
                         if (!sleepQuietly(botStepDelayMs)) {

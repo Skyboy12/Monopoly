@@ -178,6 +178,8 @@ public class Player {
                         StreetProperty sp = (StreetProperty) prop;
                         sp.setHouseCount(0);
                         sp.setHasHotel(false);
+                    } else if (prop instanceof RailroadProperty) {
+                        ((RailroadProperty) prop).setUpgradeLevel(0);
                     }
                     prop.setOwner(null);
                 }
@@ -197,7 +199,7 @@ public class Player {
     public synchronized int getRailroadCount() {
         int count = 0;
         for (PropertyTile prop : ownedProperties) {
-            if (prop instanceof RailroadProperty) {
+            if (prop instanceof RailroadProperty && !prop.isMortgaged()) {
                 count++;
             }
         }
@@ -207,7 +209,7 @@ public class Player {
     public synchronized int getUtilityCount() {
         int count = 0;
         for (PropertyTile prop : ownedProperties) {
-            if (prop instanceof UtilityProperty) {
+            if (prop instanceof UtilityProperty && !prop.isMortgaged()) {
                 count++;
             }
         }
@@ -302,8 +304,29 @@ public class Player {
                 StreetProperty sp = (StreetProperty) p;
                 int cost = sp.getBuildingCost();
                 buildingValue = sp.isHasHotel() ? 5 * cost : sp.getHouseCount() * cost;
+            } else if (p instanceof RailroadProperty) {
+                RailroadProperty rr = (RailroadProperty) p;
+                buildingValue = rr.getUpgradeLevel() * rr.getBuildingCost();
             }
             total += (p.getPrice() + buildingValue) / 2;
+        }
+        return total;
+    }
+
+    public synchronized int getNetWorth() {
+        int total = this.money;
+        for (PropertyTile p : this.ownedProperties) {
+            int propVal = p.isMortgaged() ? (p.getPrice() / 2) : p.getPrice();
+            int buildingValue = 0;
+            if (p instanceof StreetProperty) {
+                StreetProperty sp = (StreetProperty) p;
+                int cost = sp.getBuildingCost();
+                buildingValue = sp.isHasHotel() ? 5 * cost : sp.getHouseCount() * cost;
+            } else if (p instanceof RailroadProperty) {
+                RailroadProperty rr = (RailroadProperty) p;
+                buildingValue = rr.getUpgradeLevel() * rr.getBuildingCost();
+            }
+            total += propVal + buildingValue;
         }
         return total;
     }

@@ -36,6 +36,7 @@ export function createGameSocket({
     return {
       sendRoll: noopSender,
       sendBuy: noopSender,
+      sendBuyout: noopSender,
       sendUpgrade: noopSender,
       sendSell: noopSender,
       sendItem: noopSender,
@@ -152,6 +153,8 @@ export function createGameSocket({
       send(`/app/room/${roomId}/roll-dice`, { roomId, playerId: userId, turnId }),
     sendBuy: (turnId, tileIndex) =>
       send(`/app/room/${roomId}/buy-property`, { roomId, playerId: userId, turnId, tileIndex }),
+    sendBuyout: (turnId, tileIndex) =>
+      send(`/app/room/${roomId}/buyout-property`, { roomId, playerId: userId, turnId, tileIndex }),
     sendUpgrade: (turnId, tileIndex) =>
       send(`/app/room/${roomId}/upgrade-property`, { roomId, playerId: userId, turnId, tileIndex }),
     sendSell: (turnId, tileIndex) =>

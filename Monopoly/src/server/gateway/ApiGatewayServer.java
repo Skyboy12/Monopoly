@@ -213,7 +213,9 @@ public class ApiGatewayServer {
                     || type == GameEngine.EngineEvent.Type.PLAYER_BANKRUPT
                     || type == GameEngine.EngineEvent.Type.RENT_PAID
                     || type == GameEngine.EngineEvent.Type.TAX_PAID
-                    || type == GameEngine.EngineEvent.Type.CARD_DRAWN);
+                    || type == GameEngine.EngineEvent.Type.JACKPOT_CLAIMED
+                    || type == GameEngine.EngineEvent.Type.CARD_DRAWN
+                    || type == GameEngine.EngineEvent.Type.GAME_FINISHED);
             if (WebSocketStompBroker.isDirectCommandInProgress()
                     && !isAutoShield
                     && !isSpecialEvent
@@ -224,6 +226,7 @@ public class ApiGatewayServer {
                     && type != GameEngine.EngineEvent.Type.BOT_TAKEOVER
                     && type != GameEngine.EngineEvent.Type.DICE_ROLLED
                     && type != GameEngine.EngineEvent.Type.PROPERTY_BOUGHT
+                    && type != GameEngine.EngineEvent.Type.PROPERTY_BOUGHT_OUT
                     && type != GameEngine.EngineEvent.Type.PROPERTY_SOLD
                     && type != GameEngine.EngineEvent.Type.PROPERTY_UPGRADED
                     && type != GameEngine.EngineEvent.Type.ITEM_USED
@@ -354,6 +357,30 @@ public class ApiGatewayServer {
                         ));
                         stompBroker.broadcastRoomSnapshot(roomId);
                     }
+                    case PROPERTY_BOUGHT_OUT -> {
+                        int tileIndex = parseIntSafe(data.get("tileIndex"), -1);
+                        String tileName = data.getOrDefault("tileName", "");
+                        int price = parseIntSafe(data.get("price"), 0);
+                        String previousOwnerId = data.getOrDefault("previousOwnerId", "");
+                        String prevName = previousOwnerId.isEmpty() ? "đối thủ" : resolveRoomPlayerName(room, previousOwnerId);
+                        roomManagerService.appendRoomLog(
+                                roomId,
+                                String.format(Locale.US, "[Bot] %s đã mua đứt %s từ %s với giá $%,d!",
+                                        actorName, tileName, prevName, price)
+                        );
+                        String payload = String.format(
+                                "{\"bot\":true,\"ownerId\":\"%s\",\"previousOwnerId\":\"%s\",\"tileIndex\":%d,\"tileName\":\"%s\",\"price\":%d}",
+                                SimpleJson.escape(playerId),
+                                SimpleJson.escape(previousOwnerId),
+                                tileIndex,
+                                SimpleJson.escape(tileName),
+                                price
+                        );
+                        stompBroker.broadcastToRoom(roomId, new GameMessage(
+                                "PROPERTY_BOUGHT_OUT", playerId, roomId, turnId, payload
+                        ));
+                        stompBroker.broadcastRoomSnapshot(roomId);
+                    }
                     case DEBT_PENDING -> {
                         int amount = parseIntSafe(data.get("amount"), 0);
                         String creditorId = data.getOrDefault("creditorId", "");
@@ -437,17 +464,35 @@ public class ApiGatewayServer {
                     }
                     case TAX_PAID -> {
                         int amount = parseIntSafe(data.get("amount"), 0);
+                        int jackpotPool = parseIntSafe(data.get("jackpotPool"), model.GameRoom.BASE_JACKPOT_POOL);
                         String tileName = data.getOrDefault("tileName", "thuế");
                         roomManagerService.appendRoomLog(
                                 roomId,
-                                String.format(Locale.US, "%s nộp $%,d tiền %s.", actorName, amount, tileName)
+                                String.format(Locale.US, "%s nộp $%,d tiền %s (Quỹ Độc Đắc: $%,d).",
+                                        actorName, amount, tileName, jackpotPool)
                         );
                         String payload = String.format(
-                                "{\"playerId\":\"%s\",\"tileName\":\"%s\",\"amount\":%d}",
-                                SimpleJson.escape(playerId), SimpleJson.escape(tileName), amount
+                                "{\"playerId\":\"%s\",\"tileName\":\"%s\",\"amount\":%d,\"jackpotPool\":%d}",
+                                SimpleJson.escape(playerId), SimpleJson.escape(tileName), amount, jackpotPool
                         );
                         stompBroker.broadcastToRoom(roomId, new GameMessage(
                                 "TAX_PAID", playerId, roomId, turnId, payload
+                        ));
+                    }
+                    case JACKPOT_CLAIMED -> {
+                        int amount = parseIntSafe(data.get("amount"), 0);
+                        int jackpotPool = parseIntSafe(data.get("jackpotPool"), model.GameRoom.BASE_JACKPOT_POOL);
+                        String tileName = data.getOrDefault("tileName", "Quỹ Độc Đắc");
+                        roomManagerService.appendRoomLog(
+                                roomId,
+                                String.format(Locale.US, "%s trúng %s, nhận thưởng $%,d!", actorName, tileName, amount)
+                        );
+                        String payload = String.format(
+                                "{\"playerId\":\"%s\",\"tileName\":\"%s\",\"amount\":%d,\"jackpotPool\":%d}",
+                                SimpleJson.escape(playerId), SimpleJson.escape(tileName), amount, jackpotPool
+                        );
+                        stompBroker.broadcastToRoom(roomId, new GameMessage(
+                                "JACKPOT_CLAIMED", playerId, roomId, turnId, payload
                         ));
                     }
                     case CARD_DRAWN -> {
@@ -476,23 +521,29 @@ public class ApiGatewayServer {
                     case PROPERTY_UPGRADED -> {
                         int tileIndex = parseIntSafe(data.get("tileIndex"), -1);
                         String tileName = data.getOrDefault("tileName", "");
+                        String tileType = data.getOrDefault("tileType", "STREET");
                         int cost = parseIntSafe(data.get("cost"), 0);
                         int houseCount = parseIntSafe(data.get("houseCount"), 0);
+                        int upgradeLevel = parseIntSafe(data.get("upgradeLevel"), 0);
                         boolean hasHotel = Boolean.parseBoolean(data.getOrDefault("hasHotel", "false"));
-                        String levelLabel = hasHotel ? "khách sạn" : ("nhà cấp " + houseCount);
+                        String levelLabel = "RAILROAD".equals(tileType)
+                                ? ("ga cấp " + upgradeLevel)
+                                : (hasHotel ? "khách sạn" : ("nhà cấp " + houseCount));
                         roomManagerService.appendRoomLog(
                                 roomId,
                                 String.format(Locale.US, "[Bot] %s đã nâng cấp %s lên %s ($%,d).",
                                         actorName, tileName, levelLabel, cost)
                         );
                         String payload = String.format(
-                                "{\"bot\":true,\"tileIndex\":%d,\"tileName\":\"%s\",\"cost\":%d,\"ownerId\":\"%s\",\"houseCount\":%d,\"hasHotel\":%b}",
+                                "{\"bot\":true,\"tileIndex\":%d,\"tileName\":\"%s\",\"tileType\":\"%s\",\"cost\":%d,\"ownerId\":\"%s\",\"houseCount\":%d,\"hasHotel\":%b,\"upgradeLevel\":%d}",
                                 tileIndex,
                                 SimpleJson.escape(tileName),
+                                SimpleJson.escape(tileType),
                                 cost,
                                 SimpleJson.escape(playerId),
                                 houseCount,
-                                hasHotel
+                                hasHotel,
+                                upgradeLevel
                         );
                         stompBroker.broadcastToRoom(roomId, new GameMessage(
                                 "PROPERTY_UPGRADED", playerId, roomId, turnId, payload
@@ -638,13 +689,27 @@ public class ApiGatewayServer {
                         stompBroker.broadcastRoomSnapshot(roomId);
                     }
                     case GAME_FINISHED -> {
-                        roomManagerService.appendRoomLog(roomId, "Ván đấu đã kết thúc!");
+                        String winnerId = data.getOrDefault("winnerId", "");
+                        String winReason = data.getOrDefault("winReason", "");
+                        String winReasonLabel = data.getOrDefault("winReasonLabel", "");
+                        String winnerName = winnerId.isEmpty() ? "" : resolveRoomPlayerName(room, winnerId);
+                        if (!winnerName.isEmpty() && !winReasonLabel.isEmpty()) {
+                            roomManagerService.appendRoomLog(
+                                    roomId,
+                                    String.format("Ván đấu kết thúc! %s chiến thắng (%s).", winnerName, winReasonLabel)
+                            );
+                        } else {
+                            roomManagerService.appendRoomLog(roomId, "Ván đấu đã kết thúc!");
+                        }
                         recordFinishedMatchElo(room);
                         String remainingPlayers = data.getOrDefault("remainingPlayers", "0");
                         String senderId = playerId.isEmpty() ? "SERVER" : playerId;
                         String payload = String.format(
-                                "{\"roomStatus\":\"FINISHED\",\"remainingPlayers\":\"%s\"}",
-                                SimpleJson.escape(remainingPlayers)
+                                "{\"roomStatus\":\"FINISHED\",\"remainingPlayers\":\"%s\",\"winnerId\":\"%s\",\"winReason\":\"%s\",\"winReasonLabel\":\"%s\"}",
+                                SimpleJson.escape(remainingPlayers),
+                                SimpleJson.escape(winnerId),
+                                SimpleJson.escape(winReason),
+                                SimpleJson.escape(winReasonLabel)
                         );
                         stompBroker.broadcastToRoom(roomId, new GameMessage(
                                 "GAME_FINISHED", senderId, roomId, turnId, payload
@@ -1093,11 +1158,21 @@ public class ApiGatewayServer {
         String winnerIdStr = null;
         java.util.List<String> loserIds = new java.util.ArrayList<>();
         synchronized (room) {
-            for (Player p : room.getPlayers()) {
-                if (p.getStatus() != model.PlayerStatus.BANKRUPT && winnerIdStr == null) {
-                    winnerIdStr = p.getId();
-                } else {
-                    loserIds.add(p.getId());
+            String explicitWinner = room.getWinnerId();
+            if (explicitWinner != null && !explicitWinner.isBlank()) {
+                winnerIdStr = explicitWinner;
+                for (Player p : room.getPlayers()) {
+                    if (!explicitWinner.equals(p.getId())) {
+                        loserIds.add(p.getId());
+                    }
+                }
+            } else {
+                for (Player p : room.getPlayers()) {
+                    if (p.getStatus() != model.PlayerStatus.BANKRUPT && winnerIdStr == null) {
+                        winnerIdStr = p.getId();
+                    } else {
+                        loserIds.add(p.getId());
+                    }
                 }
             }
         }
