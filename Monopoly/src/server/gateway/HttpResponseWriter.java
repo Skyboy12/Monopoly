@@ -143,7 +143,13 @@ public final class HttpResponseWriter {
                 || "ROOM_NOT_WAITING".equals(code)
                 || "CONFLICT".equals(code)
                 || "FORBIDDEN_NOT_HOST".equals(code)
-                || "FORBIDDEN_NOT_IN_ROOM".equals(code)) {
+                || "FORBIDDEN_NOT_IN_ROOM".equals(code)
+                || "INVALID_ROOM_PASSWORD".equals(code)
+                || "END_VOTE_COOLDOWN".equals(code)
+                || "END_VOTE_ALREADY_ACTIVE".equals(code)
+                || "END_VOTE_NOT_ACTIVE".equals(code)
+                || "END_VOTE_NOT_ALLOWED".equals(code)
+                || "INVALID_SETTINGS".equals(code)) {
             return 422;
         }
         if ("PAYLOAD_TOO_LARGE".equals(code)) {

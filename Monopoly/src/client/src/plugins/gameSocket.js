@@ -58,6 +58,8 @@ export function createGameSocket({
       sendGhostNudgeDice: noopSender,
       sendGhostPassInterrupt: noopSender,
       sendGhostSelectCurse: noopSender,
+      sendStartEndVote: noopSender,
+      sendCastEndVote: noopSender,
       disconnect: () => {},
     }
   }
@@ -214,6 +216,10 @@ export function createGameSocket({
         effect: curseEffect,
         curseEffect,
       }),
+    sendStartEndVote: () =>
+      send(`/app/room/${roomId}/start-end-vote`, { roomId, playerId: userId }),
+    sendCastEndVote: (agree) =>
+      send(`/app/room/${roomId}/cast-end-vote`, { roomId, playerId: userId, agree: Boolean(agree) }),
     disconnect: () => {
       active = false
       client.deactivate()

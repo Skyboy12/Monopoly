@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
-import { Crown, Building2, Coins, LogOut, Trophy } from 'lucide-react'
+import { Crown, Building2, Coins, LogOut, Trophy, Download } from 'lucide-react'
 import Logo from '../../components/Logo'
 import SessionGuardModal from '../../components/SessionGuardModal'
 import { PLAYER_COLORS } from '../../data/gameData'
 import api, { parseGamePayload } from '../../plugins/api'
+import { exportMatchLog } from '../../plugins/matchLogCache'
 import { useSingleTabGuard } from '../../plugins/useSingleTabGuard'
 import { formatMoney } from '../../utils/money'
 
@@ -109,6 +110,9 @@ export default function FinishPage() {
             players: payload.players,
             tiles: payload.tiles,
             turnId: payload.turnId,
+            completedRounds: payload.completedRounds ?? 0,
+            settings: payload.settings,
+            timeline: payload.timeline,
             winnerId: payload.winnerId || '',
             winReason: payload.winReason || '',
             winReasonLabel: payload.winReasonLabel || '',
@@ -262,6 +266,28 @@ export default function FinishPage() {
         <div className="finish-actions">
           <button
             type="button"
+            className="secondary finish-secondary"
+            onClick={() => {
+              void exportMatchLog(state.roomId || roomIdFromUrl, {
+                roomId: state.roomId || roomIdFromUrl,
+                roomName: state.roomName,
+                status: 'FINISHED',
+                finished: true,
+                turnId: state.turnId,
+                completedRounds: state.completedRounds ?? 0,
+                endlessMode: Boolean(state.settings?.endlessMode),
+                winnerName: winner?.name || state.winnerId || '',
+                winReasonLabel: state.winReasonLabel || '',
+                players: rawPlayers,
+                serverTimeline: state.timeline || [],
+              })
+            }}
+          >
+            <Download size={17} />
+            Xuất tệp log ván đấu (.txt)
+          </button>
+          <button
+            type="button"
             className="primary finish-primary"
             onClick={() => navigate('/')}
           >
@@ -269,6 +295,9 @@ export default function FinishPage() {
             Về sảnh chơi
           </button>
         </div>
+        <p className="finish-log-note">
+          Tệp log được lưu tạm và tự động xóa sau 3 ván hoặc 30 phút.
+        </p>
       </div>
 
       <SessionGuardModal

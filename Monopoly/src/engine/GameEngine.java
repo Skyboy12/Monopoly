@@ -4,6 +4,7 @@ import model.Dice;
 import model.GameRoom;
 import model.Player;
 import model.PlayerStatus;
+import model.RoomSettings;
 import model.RoomStatus;
 import model.event.GameEvent;
 import model.event.GameEventManager;
@@ -43,6 +44,8 @@ public class GameEngine {
     public static final int MAX_TURNS = 80;
     public static final int ORDER_ROLL_TIMEOUT_SECONDS = 30;
     public static final int GHOST_INTERRUPT_TIMEOUT_SECONDS = 6;
+    public static final int END_VOTE_TIMEOUT_SECONDS = 30;
+    public static final int END_VOTE_COOLDOWN_ROUNDS = 3;
 
     private final GameRoom room;
     private TurnPhase currentPhase;
@@ -67,6 +70,15 @@ public class GameEngine {
     private List<List<String>> orderRollBuckets = new ArrayList<>();
     private final Map<String, OrderRollRecord> orderRollRecords = new LinkedHashMap<>();
     private long orderRollSeqCounter = 0L;
+
+    // Endless Vote-to-End state
+    private boolean endVoteActive = false;
+    private long endVoteId = 0L;
+    private String endVoteInitiatorId = "";
+    private long endVoteDeadlineEpochMs = 0L;
+    private int endVoteCooldownUntilRound = 0;
+    private final Set<String> endVoteYesIds = new LinkedHashSet<>();
+    private final Set<String> endVoteNoIds = new LinkedHashSet<>();
 
     // Thông tin khi Bot tiếp quản do timeout.
     private boolean botControlActive;
@@ -2091,6 +2103,320 @@ public class GameEngine {
         }
     }
 
+    // ================= ENDLESS VOTE TO END =================
+
+    private List<String> getEligibleEndVoterIds() {
+        List<String> eligible = new ArrayList<>();
+        for (Player p : room.getPlayers()) {
+            if (!p.isBot() && p.getStatus() != PlayerStatus.BANKRUPT) {
+                eligible.add(p.getId());
+            }
+        }
+        return eligible;
+    }
+
+    private Map<String, String> buildEndVoteEventData(int yesCount, int noCount, int totalVoters) {
+        Map<String, String> data = new LinkedHashMap<>();
+        data.put("voteId", String.valueOf(endVoteId));
+        data.put("initiatorId", endVoteInitiatorId);
+        data.put("yesCount", String.valueOf(yesCount));
+        data.put("noCount", String.valueOf(noCount));
+        data.put("totalVoters", String.valueOf(totalVoters));
+        data.put("timeoutSeconds", String.valueOf(END_VOTE_TIMEOUT_SECONDS));
+        data.put("deadlineEpochMs", String.valueOf(endVoteDeadlineEpochMs));
+        return data;
+    }
+
+    private void evaluateEndVoteIfActive() {
+        if (!endVoteActive || room.getStatus() != RoomStatus.PLAYING) {
+            return;
+        }
+        List<String> eligibleIds = getEligibleEndVoterIds();
+        int totalVoters = eligibleIds.size();
+        if (totalVoters == 0) {
+            endVoteActive = false;
+            endVoteDeadlineEpochMs = 0L;
+            return;
+        }
+        endVoteYesIds.retainAll(eligibleIds);
+        endVoteNoIds.retainAll(eligibleIds);
+        int yesCount = endVoteYesIds.size();
+        int noCount = endVoteNoIds.size();
+
+        if (yesCount * 2 > totalVoters) {
+            Map<String, String> data = buildEndVoteEventData(yesCount, noCount, totalVoters);
+            endVoteActive = false;
+            endVoteDeadlineEpochMs = 0L;
+            emit(
+                    EngineEvent.Type.END_VOTE_PASSED,
+                    findPlayerById(endVoteInitiatorId),
+                    room.getTurnId(),
+                    data
+            );
+            finishGameWithWinner(
+                    findRichestActivePlayer(),
+                    "ENDLESS_VOTE_ENDED",
+                    "Kết thúc theo biểu quyết (>50%)",
+                    countLivingPlayers()
+            );
+        } else if ((totalVoters - noCount) * 2 <= totalVoters) {
+            endVoteCooldownUntilRound = room.getCompletedRounds() + END_VOTE_COOLDOWN_ROUNDS;
+            Map<String, String> data = buildEndVoteEventData(yesCount, noCount, totalVoters);
+            data.put("reason", "MAJORITY_IMPOSSIBLE");
+            data.put("cooldownUntilRound", String.valueOf(endVoteCooldownUntilRound));
+            endVoteActive = false;
+            endVoteDeadlineEpochMs = 0L;
+            emit(
+                    EngineEvent.Type.END_VOTE_FAILED,
+                    findPlayerById(endVoteInitiatorId),
+                    room.getTurnId(),
+                    data
+            );
+        }
+    }
+
+    public ActionResult startEndVote(String roomId, String playerId, String actionId) {
+        synchronized (room) {
+            int turnId = room.getTurnId();
+
+            ActionResult old = findDuplicate("START_END_VOTE", roomId, playerId, turnId, actionId);
+            if (old != null) {
+                return old;
+            }
+
+            if (!validActionId(actionId)) {
+                return result(false, "START_END_VOTE", actionId,
+                        "INVALID_ACTION_ID", "actionId không hợp lệ.",
+                        playerId, turnId);
+            }
+
+            if (!validRoom(roomId)) {
+                return save(result(false, "START_END_VOTE", actionId,
+                        "INVALID_ROOM", "roomId không hợp lệ.",
+                        playerId, turnId));
+            }
+
+            if (room.getStatus() != RoomStatus.PLAYING) {
+                return save(result(false, "START_END_VOTE", actionId,
+                        "ROOM_NOT_PLAYING", "Phòng không ở trạng thái PLAYING.",
+                        playerId, turnId));
+            }
+
+            if (!room.getSettings().isEndlessMode()) {
+                return save(result(false, "START_END_VOTE", actionId,
+                        "END_VOTE_NOT_ALLOWED", "Chỉ khả dụng trong chế độ Vô tận.",
+                        playerId, turnId));
+            }
+
+            Player initiator = findPlayerById(playerId);
+            if (initiator == null) {
+                return save(result(false, "START_END_VOTE", actionId,
+                        "INVALID_PLAYER", "Không tìm thấy người chơi.",
+                        playerId, turnId));
+            }
+
+            if (initiator.isBot() || initiator.getStatus() == PlayerStatus.BANKRUPT) {
+                return save(result(false, "START_END_VOTE", actionId,
+                        "END_VOTE_NOT_ALLOWED", "Người chơi không có quyền mở biểu quyết.",
+                        playerId, turnId));
+            }
+
+            if (endVoteActive) {
+                return save(result(false, "START_END_VOTE", actionId,
+                        "END_VOTE_ALREADY_ACTIVE", "Đang có cuộc biểu quyết kết thúc ván đấu.",
+                        playerId, turnId));
+            }
+
+            int completedRounds = room.getCompletedRounds();
+            if (completedRounds < endVoteCooldownUntilRound) {
+                int remainingRounds = endVoteCooldownUntilRound - completedRounds;
+                return save(result(false, "START_END_VOTE", actionId,
+                        "END_VOTE_COOLDOWN",
+                        "Chờ thêm " + remainingRounds + " vòng nữa trước khi biểu quyết lại.",
+                        playerId, turnId));
+            }
+
+            endVoteActive = true;
+            endVoteId++;
+            endVoteInitiatorId = initiator.getId();
+            endVoteDeadlineEpochMs = System.currentTimeMillis() + (END_VOTE_TIMEOUT_SECONDS * 1000L);
+            endVoteYesIds.clear();
+            endVoteNoIds.clear();
+            endVoteYesIds.add(initiator.getId());
+
+            List<String> eligibleIds = getEligibleEndVoterIds();
+            int totalVoters = eligibleIds.size();
+            int yesCount = endVoteYesIds.size();
+            int noCount = endVoteNoIds.size();
+
+            emit(
+                    EngineEvent.Type.END_VOTE_STARTED,
+                    initiator,
+                    turnId,
+                    buildEndVoteEventData(yesCount, noCount, totalVoters)
+            );
+
+            evaluateEndVoteIfActive();
+
+            return save(result(true, "START_END_VOTE", actionId,
+                    "OK", "Đã mở biểu quyết kết thúc ván đấu.",
+                    playerId, turnId));
+        }
+    }
+
+    public ActionResult castEndVote(String roomId, String playerId, boolean agree, String actionId) {
+        synchronized (room) {
+            int turnId = room.getTurnId();
+
+            ActionResult old = findDuplicate("CAST_END_VOTE", roomId, playerId, turnId, actionId);
+            if (old != null) {
+                return old;
+            }
+
+            if (!validActionId(actionId)) {
+                return result(false, "CAST_END_VOTE", actionId,
+                        "INVALID_ACTION_ID", "actionId không hợp lệ.",
+                        playerId, turnId);
+            }
+
+            if (!validRoom(roomId)) {
+                return save(result(false, "CAST_END_VOTE", actionId,
+                        "INVALID_ROOM", "roomId không hợp lệ.",
+                        playerId, turnId));
+            }
+
+            if (room.getStatus() != RoomStatus.PLAYING) {
+                return save(result(false, "CAST_END_VOTE", actionId,
+                        "ROOM_NOT_PLAYING", "Phòng không ở trạng thái PLAYING.",
+                        playerId, turnId));
+            }
+
+            if (!room.getSettings().isEndlessMode()) {
+                return save(result(false, "CAST_END_VOTE", actionId,
+                        "END_VOTE_NOT_ALLOWED", "Chỉ khả dụng trong chế độ Vô tận.",
+                        playerId, turnId));
+            }
+
+            if (!endVoteActive) {
+                return save(result(false, "CAST_END_VOTE", actionId,
+                        "END_VOTE_NOT_ACTIVE", "Hiện không có cuộc biểu quyết nào.",
+                        playerId, turnId));
+            }
+
+            Player voter = findPlayerById(playerId);
+            if (voter == null) {
+                return save(result(false, "CAST_END_VOTE", actionId,
+                        "INVALID_PLAYER", "Không tìm thấy người chơi.",
+                        playerId, turnId));
+            }
+
+            if (voter.isBot() || voter.getStatus() == PlayerStatus.BANKRUPT) {
+                return save(result(false, "CAST_END_VOTE", actionId,
+                        "END_VOTE_NOT_ALLOWED", "Người chơi không có quyền biểu quyết.",
+                        playerId, turnId));
+            }
+
+            if (agree) {
+                endVoteNoIds.remove(voter.getId());
+                endVoteYesIds.add(voter.getId());
+            } else {
+                endVoteYesIds.remove(voter.getId());
+                endVoteNoIds.add(voter.getId());
+            }
+
+            List<String> eligibleIds = getEligibleEndVoterIds();
+            int totalVoters = eligibleIds.size();
+            endVoteYesIds.retainAll(eligibleIds);
+            endVoteNoIds.retainAll(eligibleIds);
+            int yesCount = endVoteYesIds.size();
+            int noCount = endVoteNoIds.size();
+
+            Map<String, String> updateData = buildEndVoteEventData(yesCount, noCount, totalVoters);
+            updateData.put("agree", String.valueOf(agree));
+            emit(
+                    EngineEvent.Type.END_VOTE_UPDATED,
+                    voter,
+                    turnId,
+                    updateData
+            );
+
+            evaluateEndVoteIfActive();
+
+            return save(result(true, "CAST_END_VOTE", actionId,
+                    "OK", "Đã ghi nhận phiếu biểu quyết.",
+                    playerId, turnId));
+        }
+    }
+
+    public ActionResult resolveEndVoteTimeout(String roomId, long voteId) {
+        synchronized (room) {
+            int turnId = room.getTurnId();
+
+            if (!validRoom(roomId)) {
+                return result(false, "END_VOTE_TIMEOUT", newId(),
+                        "INVALID_ROOM", "roomId không hợp lệ.",
+                        null, turnId);
+            }
+
+            if (room.getStatus() != RoomStatus.PLAYING || !endVoteActive || endVoteId != voteId) {
+                return result(false, "END_VOTE_TIMEOUT", newId(),
+                        "END_VOTE_NOT_ACTIVE", "Biểu quyết không còn hiệu lực.",
+                        null, turnId);
+            }
+
+            List<String> eligibleIds = getEligibleEndVoterIds();
+            int totalVoters = eligibleIds.size();
+            endVoteYesIds.retainAll(eligibleIds);
+            endVoteNoIds.retainAll(eligibleIds);
+            int yesCount = endVoteYesIds.size();
+            int noCount = endVoteNoIds.size();
+
+            endVoteCooldownUntilRound = room.getCompletedRounds() + END_VOTE_COOLDOWN_ROUNDS;
+            Map<String, String> failData = buildEndVoteEventData(yesCount, noCount, totalVoters);
+            failData.put("reason", "TIMEOUT");
+            failData.put("cooldownUntilRound", String.valueOf(endVoteCooldownUntilRound));
+
+            endVoteActive = false;
+            endVoteDeadlineEpochMs = 0L;
+
+            emit(
+                    EngineEvent.Type.END_VOTE_FAILED,
+                    findPlayerById(endVoteInitiatorId),
+                    turnId,
+                    failData
+            );
+
+            return result(true, "END_VOTE_TIMEOUT", newId(),
+                    "OK", "Biểu quyết đã hết thời gian.",
+                    null, turnId);
+        }
+    }
+
+    public EndVoteSnapshot getEndVoteSnapshot() {
+        synchronized (room) {
+            if (room.getStatus() != RoomStatus.PLAYING || !room.getSettings().isEndlessMode()) {
+                return null;
+            }
+            List<String> eligibleIds = getEligibleEndVoterIds();
+            endVoteYesIds.retainAll(eligibleIds);
+            endVoteNoIds.retainAll(eligibleIds);
+            int cooldownRoundsRemaining = Math.max(0, endVoteCooldownUntilRound - room.getCompletedRounds());
+            return new EndVoteSnapshot(
+                    endVoteActive,
+                    endVoteId,
+                    endVoteInitiatorId == null ? "" : endVoteInitiatorId,
+                    eligibleIds.size(),
+                    endVoteYesIds.size(),
+                    endVoteNoIds.size(),
+                    new ArrayList<>(endVoteYesIds),
+                    new ArrayList<>(endVoteNoIds),
+                    cooldownRoundsRemaining,
+                    endVoteCooldownUntilRound,
+                    endVoteDeadlineEpochMs
+            );
+        }
+    }
+
     // ================= SURRENDER =================
 
     public ActionResult surrenderPlayer(
@@ -2162,28 +2488,35 @@ public class GameEngine {
 
             if (!checkGameFinished()) {
                 String targetId = target.getId();
-                if (currentPhase == TurnPhase.ORDER_ROLLING) {
-                    activeOrderRollPlayerIds.remove(targetId);
-                    orderRollRecords.remove(targetId);
-                    orderRollBuckets.forEach(bucket -> bucket.remove(targetId));
-                    orderRollBuckets.removeIf(List::isEmpty);
-                    if (allActiveOrderRollersSubmitted()) {
-                        finalizeOrderRollRound();
-                    }
-                } else if (getActionPhase() == TurnPhase.AWAITING_GHOST_INTERRUPT && pendingGhostInterrupt != null) {
-                    if (targetId.equals(pendingGhostInterrupt.rollerId)) {
-                        pendingGhostInterrupt = null;
-                        advanceTurn(target, turnId);
-                    } else if (pendingGhostInterrupt.eligibleGhostIds.remove(targetId)) {
-                        pendingGhostInterrupt.passedGhostIds.remove(targetId);
-                        if (pendingGhostInterrupt.passedGhostIds.containsAll(pendingGhostInterrupt.eligibleGhostIds)) {
-                            PendingGhostInterrupt pending = pendingGhostInterrupt;
-                            pendingGhostInterrupt = null;
-                            completeLivingPlayerRoll(pending, "ROLL_DICE", pending.actionId);
+                if (endVoteActive) {
+                    endVoteYesIds.remove(targetId);
+                    endVoteNoIds.remove(targetId);
+                    evaluateEndVoteIfActive();
+                }
+                if (room.getStatus() == RoomStatus.PLAYING) {
+                    if (currentPhase == TurnPhase.ORDER_ROLLING) {
+                        activeOrderRollPlayerIds.remove(targetId);
+                        orderRollRecords.remove(targetId);
+                        orderRollBuckets.forEach(bucket -> bucket.remove(targetId));
+                        orderRollBuckets.removeIf(List::isEmpty);
+                        if (allActiveOrderRollersSubmitted()) {
+                            finalizeOrderRollRound();
                         }
+                    } else if (getActionPhase() == TurnPhase.AWAITING_GHOST_INTERRUPT && pendingGhostInterrupt != null) {
+                        if (targetId.equals(pendingGhostInterrupt.rollerId)) {
+                            pendingGhostInterrupt = null;
+                            advanceTurn(target, turnId);
+                        } else if (pendingGhostInterrupt.eligibleGhostIds.remove(targetId)) {
+                            pendingGhostInterrupt.passedGhostIds.remove(targetId);
+                            if (pendingGhostInterrupt.passedGhostIds.containsAll(pendingGhostInterrupt.eligibleGhostIds)) {
+                                PendingGhostInterrupt pending = pendingGhostInterrupt;
+                                pendingGhostInterrupt = null;
+                                completeLivingPlayerRoll(pending, "ROLL_DICE", pending.actionId);
+                            }
+                        }
+                    } else if (isCurrent) {
+                        advanceTurn(target, turnId);
                     }
-                } else if (isCurrent) {
-                    advanceTurn(target, turnId);
                 }
             }
 
@@ -2367,12 +2700,15 @@ public class GameEngine {
             }
         }
 
-        if (room.getTurnId() >= MAX_TURNS) {
+        RoomSettings settings = room.getSettings();
+        if (!settings.isEndlessMode()
+                && settings.isWinTurnLimit()
+                && room.getTurnId() >= settings.getMaxTurns()) {
             Player richest = findRichestActivePlayer();
             finishGameWithWinner(
                     richest,
                     "TURN_LIMIT_NET_WORTH",
-                    "Dẫn đầu tổng tài sản sau " + MAX_TURNS + " lượt",
+                    "Dẫn đầu tổng tài sản sau " + settings.getMaxTurns() + " lượt",
                     countLivingPlayers()
             );
             return;
@@ -2381,6 +2717,10 @@ public class GameEngine {
         clearBotControl();
 
         room.nextTurn();
+        evaluateEndVoteIfActive();
+        if (room.getStatus() != RoomStatus.PLAYING) {
+            return;
+        }
 
         consecutiveDoubles = 0;
         swappedPositionThisTurn = false;
@@ -2914,6 +3254,8 @@ public class GameEngine {
             String winReason,
             String winReasonLabel,
             int activePlayers) {
+        endVoteActive = false;
+        endVoteDeadlineEpochMs = 0L;
         String winnerId = (winner != null) ? winner.getId() : "";
         room.setWinOutcome(winnerId, winReason, winReasonLabel);
         room.setStatus(RoomStatus.FINISHED);
@@ -2938,15 +3280,19 @@ public class GameEngine {
         if (player == null || !player.isLiving()) {
             return false;
         }
-        if (room.getBoard().countFullHotelMonopolies(player) >= 2) {
+        RoomSettings settings = room.getSettings();
+        if (settings.isWinTwoHotelMonopolies()
+                && room.getBoard().countFullHotelMonopolies(player) >= 2) {
             finishGameWithWinner(player, "TWO_HOTEL_MONOPOLIES", "Đạt 2 Bộ màu toàn Khách sạn", activePlayers);
             return true;
         }
-        if (player.getRailroadCount() >= 3) {
+        if (settings.isWinThreeRailroads()
+                && player.getRailroadCount() >= 3) {
             finishGameWithWinner(player, "THREE_RAILROADS", "Chiếm lĩnh 3 Nhà ga", activePlayers);
             return true;
         }
-        if (room.getBoard().countColorMonopolies(player) >= 3) {
+        if (settings.isWinThreeColorMonopolies()
+                && room.getBoard().countColorMonopolies(player) >= 3) {
             finishGameWithWinner(player, "THREE_COLOR_MONOPOLIES", "Độc quyền 3 Bộ màu", activePlayers);
             return true;
         }
@@ -3381,7 +3727,11 @@ public class GameEngine {
             GHOST_INTERRUPT_OPENED,
             GHOST_DICE_MANIPULATED,
             GHOST_REVIVED,
-            GHOST_GRUDGE_GAINED
+            GHOST_GRUDGE_GAINED,
+            END_VOTE_STARTED,
+            END_VOTE_UPDATED,
+            END_VOTE_PASSED,
+            END_VOTE_FAILED
         }
 
         private final String eventId;
@@ -3642,6 +3992,89 @@ public class GameEngine {
 
         public List<String> getPassedGhostIds() {
             return passedGhostIds;
+        }
+    }
+
+    public static final class EndVoteSnapshot {
+        private final boolean active;
+        private final long voteId;
+        private final String initiatorId;
+        private final int totalVoters;
+        private final int yesCount;
+        private final int noCount;
+        private final List<String> yesVoterIds;
+        private final List<String> noVoterIds;
+        private final int cooldownRoundsRemaining;
+        private final int cooldownUntilRound;
+        private final long deadlineEpochMs;
+
+        public EndVoteSnapshot(
+                boolean active,
+                long voteId,
+                String initiatorId,
+                int totalVoters,
+                int yesCount,
+                int noCount,
+                List<String> yesVoterIds,
+                List<String> noVoterIds,
+                int cooldownRoundsRemaining,
+                int cooldownUntilRound,
+                long deadlineEpochMs) {
+            this.active = active;
+            this.voteId = voteId;
+            this.initiatorId = initiatorId == null ? "" : initiatorId;
+            this.totalVoters = totalVoters;
+            this.yesCount = yesCount;
+            this.noCount = noCount;
+            this.yesVoterIds = Collections.unmodifiableList(new ArrayList<>(yesVoterIds));
+            this.noVoterIds = Collections.unmodifiableList(new ArrayList<>(noVoterIds));
+            this.cooldownRoundsRemaining = cooldownRoundsRemaining;
+            this.cooldownUntilRound = cooldownUntilRound;
+            this.deadlineEpochMs = deadlineEpochMs;
+        }
+
+        public boolean isActive() {
+            return active;
+        }
+
+        public long getVoteId() {
+            return voteId;
+        }
+
+        public String getInitiatorId() {
+            return initiatorId;
+        }
+
+        public int getTotalVoters() {
+            return totalVoters;
+        }
+
+        public int getYesCount() {
+            return yesCount;
+        }
+
+        public int getNoCount() {
+            return noCount;
+        }
+
+        public List<String> getYesVoterIds() {
+            return yesVoterIds;
+        }
+
+        public List<String> getNoVoterIds() {
+            return noVoterIds;
+        }
+
+        public int getCooldownRoundsRemaining() {
+            return cooldownRoundsRemaining;
+        }
+
+        public int getCooldownUntilRound() {
+            return cooldownUntilRound;
+        }
+
+        public long getDeadlineEpochMs() {
+            return deadlineEpochMs;
         }
     }
 

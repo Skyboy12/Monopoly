@@ -10,12 +10,19 @@ import {
   RefreshCw,
   AlertCircle,
   DoorOpen,
+  Lock,
+  Infinity as InfinityIcon,
+  Download,
+  FileText,
+  Eye,
+  EyeOff,
 } from 'lucide-react'
 import Topbar from '../../components/Topbar'
 import Logo from '../../components/Logo'
 import CreateRoomModal from '../../components/CreateRoomModal'
 import SessionGuardModal from '../../components/SessionGuardModal'
 import api, { getApiError, parseGamePayload } from '../../plugins/api'
+import { exportMatchLog, listCachedMatches } from '../../plugins/matchLogCache'
 import { performLogout } from '../../plugins/sessionGuard'
 import { useSingleTabGuard } from '../../plugins/useSingleTabGuard'
 
@@ -42,6 +49,9 @@ function normalizeRoom(room) {
     roomName: room.roomName || 'Phòng Monopoly',
     players: Number(room.currentPlayers ?? room.players ?? 0),
     maxPlayers: Number(room.maxPlayers ?? 4),
+    hasPassword: Boolean(room.hasPassword),
+    endlessMode: Boolean(room.endlessMode),
+    botCount: Number(room.botCount ?? 0),
     statusCode,
     statusLabel,
   }
@@ -61,6 +71,15 @@ export default function HomePage() {
   const [currentUser, setCurrentUser] = useState(readStoredUser)
   const [activeRoom, setActiveRoom] = useState(null)
   const [loggingOutRejoin, setLoggingOutRejoin] = useState(false)
+  const [passwordModal, setPasswordModal] = useState({
+    open: false,
+    roomId: '',
+    roomName: '',
+    password: '',
+    showPassword: false,
+    error: '',
+  })
+  const [cachedMatches, setCachedMatches] = useState(() => listCachedMatches())
 
   const tabGuard = useSingleTabGuard({
     userId: currentUser.userId || currentUser.id || currentUser.username || '',
@@ -155,6 +174,7 @@ export default function HomePage() {
       if (!cancelled) {
         void fetchRooms()
         void fetchActiveRoom()
+        setCachedMatches(listCachedMatches())
       }
     }, 5000)
     return () => {
@@ -170,7 +190,7 @@ export default function HomePage() {
     })
   }
 
-  const createRoom = async ({ roomName, maxPlayers, botCount = 0 }) => {
+  const createRoom = async ({ roomName, maxPlayers, password = '' }) => {
     if (activeRoom?.roomId) {
       setCreateModal(false)
       setLobbyError('Bạn đang thuộc một phòng khác. Vui lòng quay lại phòng hiện tại.')
@@ -180,7 +200,11 @@ export default function HomePage() {
     setCreateError('')
     setCreatingRoom(true)
     try {
-      const response = await api.post('/api/v1/rooms', { roomName, maxPlayers, botCount })
+      const body = { roomName, maxPlayers }
+      if (password && password.trim()) {
+        body.password = password.trim()
+      }
+      const response = await api.post('/api/v1/rooms', body)
       if (response.data?.type === 'ERROR') {
         const errPayload = parseGamePayload(response.data)
         const errCode = errPayload.error || errPayload.code || ''
@@ -231,7 +255,7 @@ export default function HomePage() {
     }
   }
 
-  const joinRoom = async (rawRoomId) => {
+  const joinRoom = async (rawRoomId, passwordOverride = null) => {
     const cleanId = rawRoomId.trim()
     if (!cleanId) {
       setLobbyError('Vui lòng nhập mã phòng hợp lệ.')
@@ -241,10 +265,27 @@ export default function HomePage() {
       setLobbyError('Bạn đang ở trong một phòng khác. Vui lòng quay lại phòng hiện tại.')
       return
     }
+    const targetRoom = rooms.find((r) => r.id === cleanId)
     const isAlreadyHost = rooms.some(
       (r) => r.id === cleanId && currentUser.userId && r.hostId === currentUser.userId,
     )
     const isAlreadyActive = (activeRoom?.roomId || activeRoomId) === cleanId
+    if (
+      passwordOverride === null &&
+      targetRoom?.hasPassword &&
+      !isAlreadyHost &&
+      !isAlreadyActive
+    ) {
+      setPasswordModal({
+        open: true,
+        roomId: cleanId,
+        roomName: targetRoom.roomName || cleanId,
+        password: '',
+        showPassword: false,
+        error: '',
+      })
+      return
+    }
     const canReenterDirectly = (code, msg) =>
       code === 'ALREADY_IN_ROOM' ||
       /ALREADY_IN_ROOM/i.test(msg) ||
@@ -254,9 +295,16 @@ export default function HomePage() {
     setLobbyError('')
     setJoiningId(cleanId)
     try {
-      const response = await api.post(`/api/v1/rooms/${encodeURIComponent(cleanId)}/join`, {
+      const joinBody = {
         userName: currentUser.displayName || currentUser.username,
-      })
+      }
+      if (passwordOverride !== null && passwordOverride.trim() !== '') {
+        joinBody.password = passwordOverride.trim()
+      }
+      const response = await api.post(
+        `/api/v1/rooms/${encodeURIComponent(cleanId)}/join`,
+        joinBody,
+      )
       if (response.data?.type === 'ERROR') {
         const errPayload = parseGamePayload(response.data)
         const errCode = errPayload.error || errPayload.code || response.data?.code || ''
@@ -268,11 +316,27 @@ export default function HomePage() {
             status: 'PLAYING',
             playerStatus: 'ACTIVE',
           })
+          setPasswordModal((prev) => ({ ...prev, open: false }))
           setLobbyError(errMsg)
           return
         }
         if (canReenterDirectly(errCode, errMsg)) {
+          setPasswordModal((prev) => ({ ...prev, open: false }))
           openGameRoom(cleanId)
+          return
+        }
+        if (errCode === 'INVALID_ROOM_PASSWORD' || /INVALID_ROOM_PASSWORD/i.test(errMsg)) {
+          setPasswordModal((prev) => ({
+            open: true,
+            roomId: cleanId,
+            roomName: targetRoom?.roomName || prev.roomName || cleanId,
+            password: prev.open && prev.roomId === cleanId ? prev.password : '',
+            showPassword: prev.open && prev.roomId === cleanId ? prev.showPassword : false,
+            error:
+              passwordOverride !== null
+                ? errMsg || 'Mật khẩu phòng không chính xác.'
+                : 'Phòng này yêu cầu mật khẩu để tham gia.',
+          }))
           return
         }
         setLobbyError(errMsg)
@@ -280,6 +344,7 @@ export default function HomePage() {
       }
       const payload = parseGamePayload(response.data)
       const targetRoomId = payload.roomId || cleanId
+      setPasswordModal((prev) => ({ ...prev, open: false, password: '', error: '' }))
       openGameRoom(targetRoomId, payload.turnId ?? 1)
     } catch (error) {
       if (error.response?.status === 401) {
@@ -296,17 +361,43 @@ export default function HomePage() {
           status: 'PLAYING',
           playerStatus: 'ACTIVE',
         })
+        setPasswordModal((prev) => ({ ...prev, open: false }))
         setLobbyError(errMsg || 'Bạn đang tham gia một phòng khác.')
         return
       }
       if (canReenterDirectly(errCode, errMsg)) {
+        setPasswordModal((prev) => ({ ...prev, open: false }))
         openGameRoom(cleanId)
+        return
+      }
+      if (errCode === 'INVALID_ROOM_PASSWORD' || /INVALID_ROOM_PASSWORD/i.test(errMsg)) {
+        setPasswordModal((prev) => ({
+          open: true,
+          roomId: cleanId,
+          roomName: targetRoom?.roomName || prev.roomName || cleanId,
+          password: prev.open && prev.roomId === cleanId ? prev.password : '',
+          showPassword: prev.open && prev.roomId === cleanId ? prev.showPassword : false,
+          error:
+            passwordOverride !== null
+              ? errMsg || 'Mật khẩu phòng không chính xác.'
+              : 'Phòng này yêu cầu mật khẩu để tham gia.',
+        }))
         return
       }
       setLobbyError(getApiError(error, 'Không thể tham gia phòng.'))
     } finally {
       setJoiningId('')
     }
+  }
+
+  const handleSubmitPasswordModal = (event) => {
+    event.preventDefault()
+    if (!passwordModal.roomId) return
+    if (!passwordModal.password.trim()) {
+      setPasswordModal((prev) => ({ ...prev, error: 'Vui lòng nhập mật khẩu phòng.' }))
+      return
+    }
+    void joinRoom(passwordModal.roomId, passwordModal.password)
   }
 
   const handleJoinByCode = (event) => {
@@ -503,7 +594,23 @@ export default function HomePage() {
                           <small>Mã phòng</small>
                           <h3>{room.id}</h3>
                         </div>
-                        <span className="mode-badge">Party</span>
+                        <div className="room-badges-group">
+                          {room.hasPassword && (
+                            <span className="mode-badge mode-badge-lock" title="Phòng có mật khẩu">
+                              <Lock size={11} />
+                              Có mật khẩu
+                            </span>
+                          )}
+                          {room.endlessMode && (
+                            <span className="mode-badge mode-badge-endless" title="Chế độ Vô tận">
+                              <InfinityIcon size={11} />
+                              Endless
+                            </span>
+                          )}
+                          {!room.hasPassword && !room.endlessMode && (
+                            <span className="mode-badge">Party</span>
+                          )}
+                        </div>
                       </div>
                       <p className="room-map">
                         <MapPin size={13} />
@@ -549,8 +656,109 @@ export default function HomePage() {
               })}
             </div>
           )}
+
+          {cachedMatches.length > 0 && (
+            <section className="recent-logs-card" aria-label="Nhật ký ván gần đây">
+              <div className="recent-logs-head">
+                <div>
+                  <FileText size={15} />
+                  <strong>Nhật ký ván gần đây</strong>
+                </div>
+                <small>Tự động xóa sau 3 ván hoặc 30 phút</small>
+              </div>
+              <div className="recent-logs-list">
+                {cachedMatches.map((entry) => (
+                  <div className="recent-log-item" key={entry.roomId}>
+                    <div className="recent-log-meta">
+                      <strong>{entry.roomName || entry.roomId}</strong>
+                      <span>
+                        {entry.roomId} • {entry.finished ? 'Đã kết thúc' : 'Đang lưu tạm'} • Lượt{' '}
+                        {entry.turnId || 0}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="recent-log-export-btn"
+                      onClick={() => {
+                        void exportMatchLog(entry.roomId).then(() => {
+                          setCachedMatches(listCachedMatches())
+                        })
+                      }}
+                    >
+                      <Download size={13} />
+                      Xuất .txt
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
         </section>
       </div>
+
+      {passwordModal.open && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setPasswordModal((prev) => ({ ...prev, open: false, error: '' }))}
+        >
+          <form
+            className="create-modal"
+            onClick={(event) => event.stopPropagation()}
+            onSubmit={handleSubmitPasswordModal}
+          >
+            <button
+              type="button"
+              className="modal-close"
+              onClick={() => setPasswordModal((prev) => ({ ...prev, open: false, error: '' }))}
+              aria-label="Đóng"
+            >
+              ×
+            </button>
+            <p className="eyebrow">Phòng riêng tư</p>
+            <h2>Nhập mật khẩu phòng</h2>
+            <p className="modal-sub-copy">
+              Phòng <strong>{passwordModal.roomName}</strong> ({passwordModal.roomId}) yêu cầu mật
+              khẩu để tham gia.
+            </p>
+            {passwordModal.error && <div className="modal-error">{passwordModal.error}</div>}
+            <label>
+              Mật khẩu
+              <div className="password-input-wrap">
+                <input
+                  type={passwordModal.showPassword ? 'text' : 'password'}
+                  value={passwordModal.password}
+                  onChange={(event) =>
+                    setPasswordModal((prev) => ({
+                      ...prev,
+                      password: event.target.value,
+                      error: '',
+                    }))
+                  }
+                  placeholder="Nhập mật khẩu phòng"
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  className="password-toggle-btn"
+                  onClick={() =>
+                    setPasswordModal((prev) => ({ ...prev, showPassword: !prev.showPassword }))
+                  }
+                  aria-label={passwordModal.showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
+                >
+                  {passwordModal.showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              </div>
+            </label>
+            <button
+              type="submit"
+              className="primary wide"
+              disabled={Boolean(joiningId)}
+            >
+              {joiningId ? 'Đang kiểm tra...' : 'Xác nhận vào phòng'}
+            </button>
+          </form>
+        </div>
+      )}
 
       {createModal && !hasActiveRoom && (
         <CreateRoomModal

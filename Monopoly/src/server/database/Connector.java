@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public class Connector {
     private static final String DEFAULT_DB_NAME = "monopoly";
-    private static final int MAX_POOL_SIZE = 8;
+    private static final int MAX_POOL_SIZE = 16;
     private static final String JDBC_PARAMS_NO_SSL =
             "useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&connectTimeout=5000&socketTimeout=10000";
     private static final String JDBC_PARAMS_SSL =
@@ -290,9 +290,56 @@ public class Connector {
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """;
 
+        String createMatchesTable = """
+            CREATE TABLE IF NOT EXISTS matches (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                room_id VARCHAR(64) NOT NULL,
+                room_name VARCHAR(100) NOT NULL,
+                host_user_id INT NULL,
+                max_players TINYINT NOT NULL,
+                bot_count TINYINT NOT NULL DEFAULT 0,
+                endless_mode BOOLEAN NOT NULL DEFAULT FALSE,
+                has_password BOOLEAN NOT NULL DEFAULT FALSE,
+                win_conditions_json TEXT NULL,
+                total_turns INT NOT NULL DEFAULT 0,
+                total_rounds INT NOT NULL DEFAULT 0,
+                winner_user_id INT NULL,
+                winner_name VARCHAR(100) NULL,
+                win_reason VARCHAR(64) NULL,
+                win_reason_label VARCHAR(150) NULL,
+                started_at TIMESTAMP NULL,
+                finished_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                INDEX idx_matches_finished_at (finished_at DESC),
+                INDEX idx_matches_winner_user_id (winner_user_id),
+                INDEX idx_matches_room_id (room_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """;
+
+        String createMatchParticipantsTable = """
+            CREATE TABLE IF NOT EXISTS match_participants (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                match_id BIGINT NOT NULL,
+                user_id INT NULL,
+                player_name VARCHAR(100) NOT NULL,
+                is_bot BOOLEAN NOT NULL DEFAULT FALSE,
+                final_status VARCHAR(24) NOT NULL,
+                final_money INT NOT NULL DEFAULT 0,
+                final_net_worth INT NOT NULL DEFAULT 0,
+                properties_count INT NOT NULL DEFAULT 0,
+                placement TINYINT NOT NULL,
+                elo_before INT NULL,
+                elo_after INT NULL,
+                FOREIGN KEY (match_id) REFERENCES matches(id) ON DELETE CASCADE,
+                INDEX idx_participants_user_id (user_id),
+                INDEX idx_participants_match_id (match_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """;
+
         try (Connection conn = getConnection(); Statement stmt = conn.createStatement()) {
             stmt.execute(createUsersTable);
             stmt.execute(createMatchHistoryTable);
+            stmt.execute(createMatchesTable);
+            stmt.execute(createMatchParticipantsTable);
             ensureDisplayNameColumn(conn, target.dbName);
         }
     }

@@ -28,6 +28,12 @@ import {
   Handshake,
   Ghost,
   Flag,
+  SlidersHorizontal,
+  Vote,
+  Lock,
+  Infinity as InfinityIcon,
+  Check,
+  X,
 } from 'lucide-react'
 import Board from '../../components/Board'
 import SessionGuardModal from '../../components/SessionGuardModal'
@@ -39,8 +45,18 @@ import {
 } from '../../data/gameData'
 import api, { getApiError, parseGamePayload } from '../../plugins/api'
 import { createGameSocket } from '../../plugins/gameSocket'
+import { saveMatchLog } from '../../plugins/matchLogCache'
 import { useSingleTabGuard } from '../../plugins/useSingleTabGuard'
 import { BAIL_AMOUNT, formatMoney } from '../../utils/money'
+
+const DEFAULT_ROOM_SETTINGS = {
+  endlessMode: false,
+  winTwoHotelMonopolies: true,
+  winThreeRailroads: true,
+  winThreeColorMonopolies: true,
+  winTurnLimit: true,
+  maxTurns: 80,
+}
 
 function readStoredUser() {
   try {
@@ -161,6 +177,10 @@ export default function GameRoomPage() {
     roomName: 'Đang tải phòng...',
     hostId: '',
     maxPlayers: 4,
+    hasPassword: false,
+    completedRounds: 0,
+    settings: { ...DEFAULT_ROOM_SETTINGS },
+    endVote: null,
     roomStatus: 'WAITING',
     turnId: location.state?.turnId ?? 1,
     maxTurns: 80,
@@ -187,6 +207,7 @@ export default function GameRoomPage() {
 
   const [loadingSnapshot, setLoadingSnapshot] = useState(true)
   const [startingGame, setStartingGame] = useState(false)
+  const [savingSettings, setSavingSettings] = useState(false)
   const [rolling, setRolling] = useState(false)
   const [hoveredPlayerId, setHoveredPlayerId] = useState(null)
   const [pinnedPlayerId, setPinnedPlayerId] = useState(null)
@@ -226,6 +247,16 @@ export default function GameRoomPage() {
   const hasConnectedOnceRef = useRef(false)
   const clockSkewRef = useRef(0)
   const localNoticeSeqRef = useRef(0)
+  const serverTimelineRef = useRef([])
+  const localNoticesRef = useRef([])
+
+  useEffect(() => {
+    serverTimelineRef.current = serverTimeline
+  }, [serverTimeline])
+
+  useEffect(() => {
+    localNoticesRef.current = localNotices
+  }, [localNotices])
 
   const tabGuard = useSingleTabGuard({
     userId: playerId || currentUser.username || '',
@@ -400,12 +431,29 @@ export default function GameRoomPage() {
       navigatedFinishRef.current = true
       sessionStorage.removeItem('activeRoomId')
       const targetRoomId = snapshot.roomId || resolvedRoomId
+      const winnerObj = (snapshot.players || []).find((p) => p.id === snapshot.winnerId)
+      void saveMatchLog({
+        roomId: targetRoomId,
+        roomName: snapshot.roomName,
+        status: 'FINISHED',
+        finished: true,
+        turnId: snapshot.turnId,
+        completedRounds: snapshot.completedRounds ?? 0,
+        endlessMode: Boolean(snapshot.settings?.endlessMode),
+        winnerName: winnerObj?.name || snapshot.winnerId || '',
+        winReasonLabel: snapshot.winReasonLabel || '',
+        players: snapshot.players,
+        serverTimeline: serverTimelineRef.current,
+        localNotices: localNoticesRef.current,
+      })
       const finishData = {
         roomId: targetRoomId,
         roomName: snapshot.roomName,
         players: snapshot.players,
         tiles: snapshot.tiles,
         turnId: snapshot.turnId,
+        completedRounds: snapshot.completedRounds ?? 0,
+        settings: snapshot.settings,
         winnerId: snapshot.winnerId || '',
         winReason: snapshot.winReason || '',
         winReasonLabel: snapshot.winReasonLabel || '',
@@ -458,14 +506,31 @@ export default function GameRoomPage() {
         payload.rentMultiplier ?? prev.rentMultiplier ?? 1,
       )
 
+      const nextSettings =
+        payload.settings && typeof payload.settings === 'object'
+          ? { ...DEFAULT_ROOM_SETTINGS, ...(prev.settings || {}), ...payload.settings }
+          : prev.settings || { ...DEFAULT_ROOM_SETTINGS }
+      const nextEndVote =
+        payload.endVote !== undefined ? payload.endVote : prev.endVote
+
       const nextState = {
         roomId: payload.roomId || prev.roomId,
         roomName: payload.roomName || prev.roomName,
         hostId: payload.hostId ?? prev.hostId,
         maxPlayers: payload.maxPlayers ?? prev.maxPlayers,
+        hasPassword:
+          payload.hasPassword !== undefined ? Boolean(payload.hasPassword) : prev.hasPassword,
+        completedRounds:
+          payload.completedRounds !== undefined
+            ? Number(payload.completedRounds)
+            : prev.completedRounds ?? 0,
+        settings: nextSettings,
+        endVote: nextEndVote,
         roomStatus: nextRoomStatus,
         turnId: nextTurnId,
-        maxTurns: Number(payload.maxTurns ?? prev.maxTurns ?? 80),
+        maxTurns: Number(
+          payload.maxTurns ?? nextSettings.maxTurns ?? prev.maxTurns ?? 80,
+        ),
         phase: nextPhase,
         botControl: nextBotControl,
         currentPlayerId: nextCurrentPlayerId,
@@ -1344,10 +1409,60 @@ export default function GameRoomPage() {
             }
             break
           }
+          case 'ROOM_SETTINGS_UPDATED': {
+            if (payload.settings || Array.isArray(payload.players)) {
+              applySnapshot(payload)
+            } else {
+              void fetchSnapshot()
+            }
+            break
+          }
+          case 'END_VOTE_STARTED':
+          case 'END_VOTE_UPDATED': {
+            const voteObj = payload.endVote || payload
+            setGameState((prev) => ({
+              ...prev,
+              endVote: {
+                ...(prev.endVote || {}),
+                ...voteObj,
+                active: voteObj.active !== undefined ? Boolean(voteObj.active) : true,
+              },
+            }))
+            if (message.type === 'END_VOTE_STARTED') {
+              const initiatorName = resolveActorName(voteObj.initiatorId)
+              showToast(`${initiatorName} đã mở biểu quyết kết thúc ván đấu!`)
+            }
+            break
+          }
+          case 'END_VOTE_PASSED': {
+            setGameState((prev) => ({
+              ...prev,
+              endVote: prev.endVote ? { ...prev.endVote, active: false } : null,
+            }))
+            showToast('Biểu quyết kết thúc đã được thông qua (>50%)!')
+            break
+          }
+          case 'END_VOTE_FAILED': {
+            const cooldownRem = Number(payload.cooldownRoundsRemaining ?? 3)
+            setGameState((prev) => ({
+              ...prev,
+              endVote: {
+                ...(prev.endVote || {}),
+                active: false,
+                cooldownRoundsRemaining: cooldownRem,
+              },
+            }))
+            showToast(`Biểu quyết không đạt >50%. Chờ ${cooldownRem} vòng hoàn chỉnh để thử lại.`)
+            void fetchSnapshot()
+            break
+          }
           case 'ROOM_JOINED':
           case 'ROOM_LEFT': {
             if (payload.hostId) {
               setGameState((prev) => ({ ...prev, hostId: payload.hostId }))
+            }
+            if (gameStateRef.current.roomStatus === 'WAITING') {
+              void fetchSnapshot()
             }
             break
           }
@@ -1386,6 +1501,39 @@ export default function GameRoomPage() {
     }, 4000)
     return () => window.clearInterval(timer)
   }, [wsConnected, resolvedRoomId, playerId, fetchSnapshot])
+
+  // Continuously persist match log to Cache API / localStorage during play
+  useEffect(() => {
+    if (!resolvedRoomId) return
+    if (gameState.roomStatus !== 'PLAYING' && gameState.roomStatus !== 'FINISHED') return
+    const winnerObj = gameState.players.find((p) => p.id === gameState.winnerId)
+    void saveMatchLog({
+      roomId: resolvedRoomId,
+      roomName: gameState.roomName,
+      status: gameState.roomStatus,
+      finished: gameState.roomStatus === 'FINISHED',
+      turnId: gameState.turnId,
+      completedRounds: gameState.completedRounds ?? 0,
+      endlessMode: Boolean(gameState.settings?.endlessMode),
+      winnerName: winnerObj?.name || gameState.winnerId || '',
+      winReasonLabel: gameState.winReasonLabel || '',
+      players: gameState.players,
+      serverTimeline,
+      localNotices,
+    })
+  }, [
+    resolvedRoomId,
+    gameState.roomName,
+    gameState.roomStatus,
+    gameState.turnId,
+    gameState.completedRounds,
+    gameState.settings?.endlessMode,
+    gameState.winnerId,
+    gameState.winReasonLabel,
+    gameState.players,
+    serverTimeline,
+    localNotices,
+  ])
 
   const myPlayer = gameState.players.find((player) => player.id === playerId) || null
   const currentPlayer =
@@ -1611,6 +1759,90 @@ export default function GameRoomPage() {
       showToast(getApiError(error, 'Không thể bắt đầu ván đấu.'))
     } finally {
       setStartingGame(false)
+    }
+  }
+
+  const humanCount = gameState.players.filter((p) => !p.isBot).length
+  const currentBotCount = gameState.players.filter((p) => p.isBot).length
+  const maxBotsAllowed = Math.max(0, (gameState.maxPlayers || 4) - Math.max(1, humanCount))
+  const roomSettings = gameState.settings || DEFAULT_ROOM_SETTINGS
+  const isEndlessMode = Boolean(roomSettings.endlessMode)
+  const endVote = gameState.endVote || null
+  const isEndVoteActive = Boolean(endVote?.active)
+  const endVoteCooldown = Number(endVote?.cooldownRoundsRemaining ?? 0)
+  const endVoteCountdown = isEndVoteActive
+    ? Math.max(
+        0,
+        Math.ceil(
+          ((endVote?.deadlineEpochMs ? endVote.deadlineEpochMs + clockSkewMs : nowMs + 30000) -
+            nowMs) /
+            1000,
+        ),
+      )
+    : 0
+  const yesVoterIds = Array.isArray(endVote?.yesVoterIds) ? endVote.yesVoterIds : []
+  const noVoterIds = Array.isArray(endVote?.noVoterIds) ? endVote.noVoterIds : []
+  const myEndVoteChoice = yesVoterIds.includes(playerId)
+    ? 'YES'
+    : noVoterIds.includes(playerId)
+      ? 'NO'
+      : null
+  const isEligibleHumanVoter =
+    isPlaying &&
+    isEndlessMode &&
+    Boolean(myPlayer) &&
+    !myPlayer.isBot &&
+    myPlayer.status !== 'BANKRUPT'
+  const canStartEndVote = isEligibleHumanVoter && !isEndVoteActive && endVoteCooldown <= 0
+
+  const updateRoomSettings = async (nextBotCount, nextSettingsPatch = {}) => {
+    if (!isWaiting || !isHost || savingSettings) return
+    const mergedSettings = {
+      ...DEFAULT_ROOM_SETTINGS,
+      ...roomSettings,
+      ...nextSettingsPatch,
+    }
+    mergedSettings.maxTurns = Math.min(500, Math.max(20, Number(mergedSettings.maxTurns) || 80))
+    setSavingSettings(true)
+    try {
+      const response = await api.post(
+        `/api/v1/rooms/${encodeURIComponent(resolvedRoomId)}/settings`,
+        {
+          botCount: Number(nextBotCount),
+          settings: mergedSettings,
+        },
+      )
+      if (response.data?.type === 'ERROR') {
+        const errPayload = parseGamePayload(response.data)
+        showToast(errPayload.message || errPayload.error || 'Không thể cập nhật thiết lập phòng.')
+        return
+      }
+      const payload = parseGamePayload(response.data)
+      if (payload && (payload.settings || Array.isArray(payload.players))) {
+        applySnapshot(payload)
+      } else {
+        await fetchSnapshot()
+      }
+    } catch (error) {
+      showToast(getApiError(error, 'Không thể cập nhật thiết lập phòng.'))
+    } finally {
+      setSavingSettings(false)
+    }
+  }
+
+  const startEndVote = () => {
+    if (!canStartEndVote) return
+    const sent = socketRef.current?.sendStartEndVote()
+    if (!sent) {
+      showToast('WebSocket chưa sẵn sàng.')
+    }
+  }
+
+  const castEndVote = (agree) => {
+    if (!isEndVoteActive || !isEligibleHumanVoter) return
+    const sent = socketRef.current?.sendCastEndVote(agree)
+    if (!sent) {
+      showToast('WebSocket chưa sẵn sàng.')
     }
   }
 
@@ -1969,6 +2201,17 @@ export default function GameRoomPage() {
               <MapPin size={13} />
               {gameState.roomName}
             </span>
+            {gameState.hasPassword && (
+              <span className="room-pill-tag" title="Phòng có mật khẩu">
+                <Lock size={11} />
+              </span>
+            )}
+            {isEndlessMode && (
+              <span className="room-pill-tag endless" title="Chế độ Vô tận">
+                <InfinityIcon size={11} />
+                Endless
+              </span>
+            )}
             <em className={wsConnected ? 'ws-online' : 'ws-offline'}>
               {wsConnected ? <Wifi size={12} /> : <WifiOff size={12} />}
               {wsConnected
@@ -1987,6 +2230,30 @@ export default function GameRoomPage() {
           >
             <RefreshCw size={15} className={loadingSnapshot ? 'spin' : ''} />
           </button>
+          {isEligibleHumanVoter && (
+            <button
+              type="button"
+              className="endless-vote-trigger"
+              onClick={startEndVote}
+              disabled={!canStartEndVote}
+              title={
+                endVoteCooldown > 0
+                  ? `Cần chờ ${endVoteCooldown} vòng hoàn chỉnh nữa`
+                  : isEndVoteActive
+                    ? 'Đang có cuộc biểu quyết diễn ra'
+                    : 'Đề xuất biểu quyết kết thúc ván đấu (>50% đồng ý)'
+              }
+            >
+              <Vote size={14} />
+              <span>
+                {isEndVoteActive
+                  ? 'Đang biểu quyết...'
+                  : endVoteCooldown > 0
+                    ? `Chờ ${endVoteCooldown} vòng nữa`
+                    : 'Kết thúc ván đấu'}
+              </span>
+            </button>
+          )}
           {isPlaying && myPlayer?.status !== 'BANKRUPT' && (
             <button
               type="button"
@@ -2019,27 +2286,216 @@ export default function GameRoomPage() {
       </header>
 
       {isWaiting && (
-        <section className="waiting-banner">
-          <div className="waiting-banner-info">
-            <span className="waiting-pill">PHÒNG CHỜ • {gameState.players.length}/{gameState.maxPlayers} NGƯỜI CHƠI</span>
-            <h2>{gameState.roomName} ({resolvedRoomId})</h2>
+        <>
+          <section className="waiting-banner">
+            <div className="waiting-banner-info">
+              <span className="waiting-pill">PHÒNG CHỜ • {gameState.players.length}/{gameState.maxPlayers} NGƯỜI CHƠI</span>
+              <h2>{gameState.roomName} ({resolvedRoomId})</h2>
+              <p>
+                {isHost
+                  ? gameState.players.length >= 2
+                    ? 'Đã đủ người chơi. Bạn là chủ phòng — nhấn "Bắt đầu ván đấu" để khởi động!'
+                    : 'Đang chờ thêm ít nhất 1 người chơi nữa tham gia để có thể bắt đầu.'
+                  : 'Đang chờ chủ phòng bắt đầu ván đấu...'}
+              </p>
+            </div>
+            <button
+              type="button"
+              className="primary start-game-btn"
+              disabled={!canStartGame}
+              onClick={startGame}
+            >
+              <Play size={16} />
+              {startingGame ? 'Đang bắt đầu...' : 'Bắt đầu ván đấu'}
+            </button>
+          </section>
+
+          <section className="room-settings-panel" aria-label="Thiết lập phòng">
+            <div className="room-settings-head">
+              <div>
+                <SlidersHorizontal size={15} />
+                <h3>Thiết lập phòng</h3>
+              </div>
+              <span className="room-settings-role">
+                {savingSettings
+                  ? 'Đang lưu...'
+                  : isHost
+                    ? 'Chủ phòng có thể chỉnh sửa'
+                    : 'Chỉ chủ phòng mới có thể thay đổi (Chỉ xem)'}
+              </span>
+            </div>
+            <div className="room-settings-grid">
+              <label className="room-setting-field">
+                <span>Số lượng Bot (0–{maxBotsAllowed})</span>
+                <select
+                  value={currentBotCount}
+                  disabled={!isHost || savingSettings}
+                  onChange={(event) =>
+                    void updateRoomSettings(Number(event.target.value), {})
+                  }
+                >
+                  {Array.from({ length: maxBotsAllowed + 1 }, (_, i) => (
+                    <option value={i} key={i}>
+                      {i === 0 ? 'Không có Bot' : `${i} Bot`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="room-setting-toggle endless-toggle">
+                <input
+                  type="checkbox"
+                  checked={isEndlessMode}
+                  disabled={!isHost || savingSettings}
+                  onChange={(event) =>
+                    void updateRoomSettings(currentBotCount, {
+                      endlessMode: event.target.checked,
+                    })
+                  }
+                />
+                <span>
+                  <strong>Chế độ Vô tận (Endless Mode)</strong>
+                  <small>Bỏ giới hạn lượt, kết thúc bằng biểu quyết &gt;50%</small>
+                </span>
+              </label>
+
+              <label className="room-setting-toggle">
+                <input
+                  type="checkbox"
+                  checked={Boolean(roomSettings.winTwoHotelMonopolies)}
+                  disabled={!isHost || savingSettings}
+                  onChange={(event) =>
+                    void updateRoomSettings(currentBotCount, {
+                      winTwoHotelMonopolies: event.target.checked,
+                    })
+                  }
+                />
+                <span>
+                  <strong>Thắng 2 Khách sạn độc quyền</strong>
+                  <small>Sở hữu khách sạn ở 2 cụm màu khác nhau</small>
+                </span>
+              </label>
+
+              <label className="room-setting-toggle">
+                <input
+                  type="checkbox"
+                  checked={Boolean(roomSettings.winThreeRailroads)}
+                  disabled={!isHost || savingSettings}
+                  onChange={(event) =>
+                    void updateRoomSettings(currentBotCount, {
+                      winThreeRailroads: event.target.checked,
+                    })
+                  }
+                />
+                <span>
+                  <strong>Thắng 3 Nhà ga</strong>
+                  <small>Sở hữu từ 3 nhà ga trở lên</small>
+                </span>
+              </label>
+
+              <label className="room-setting-toggle">
+                <input
+                  type="checkbox"
+                  checked={Boolean(roomSettings.winThreeColorMonopolies)}
+                  disabled={!isHost || savingSettings}
+                  onChange={(event) =>
+                    void updateRoomSettings(currentBotCount, {
+                      winThreeColorMonopolies: event.target.checked,
+                    })
+                  }
+                />
+                <span>
+                  <strong>Thắng 3 cụm màu</strong>
+                  <small>Sở hữu đủ 3 cụm màu độc quyền</small>
+                </span>
+              </label>
+
+              <div className="room-setting-toggle turn-limit-box">
+                <label className="turn-limit-check">
+                  <input
+                    type="checkbox"
+                    checked={!isEndlessMode && Boolean(roomSettings.winTurnLimit)}
+                    disabled={!isHost || savingSettings || isEndlessMode}
+                    onChange={(event) =>
+                      void updateRoomSettings(currentBotCount, {
+                        winTurnLimit: event.target.checked,
+                      })
+                    }
+                  />
+                  <span>
+                    <strong>Giới hạn số lượt</strong>
+                    <small>
+                      {isEndlessMode
+                        ? 'Tự tắt khi bật Endless Mode'
+                        : 'So tài sản khi chạm mốc lượt'}
+                    </small>
+                  </span>
+                </label>
+                {!isEndlessMode && roomSettings.winTurnLimit && (
+                  <input
+                    type="number"
+                    className="max-turns-input"
+                    min={20}
+                    max={500}
+                    value={roomSettings.maxTurns ?? 80}
+                    disabled={!isHost || savingSettings}
+                    onChange={(event) =>
+                      void updateRoomSettings(currentBotCount, {
+                        maxTurns: Number(event.target.value),
+                      })
+                    }
+                    aria-label="Số lượt tối đa"
+                  />
+                )}
+              </div>
+            </div>
+          </section>
+        </>
+      )}
+
+      {isPlaying && isEndVoteActive && (
+        <section className="end-vote-banner" role="region" aria-label="Biểu quyết kết thúc ván đấu">
+          <div className="end-vote-info">
+            <div className="end-vote-badge">
+              <Vote size={15} />
+              <span>BIỂU QUYẾT KẾT THÚC VÁN ĐẤU</span>
+              <b>{endVoteCountdown}s</b>
+            </div>
             <p>
-              {isHost
-                ? gameState.players.length >= 2
-                  ? 'Đã đủ người chơi. Bạn là chủ phòng — nhấn "Bắt đầu ván đấu" để khởi động!'
-                  : 'Đang chờ thêm ít nhất 1 người chơi nữa tham gia để có thể bắt đầu.'
-                : 'Đang chờ chủ phòng bắt đầu ván đấu...'}
+              <strong>
+                {gameState.players.find((p) => p.id === endVote.initiatorId)?.name ||
+                  endVote.initiatorId ||
+                  'Người chơi'}
+              </strong>{' '}
+              đề xuất kết thúc ván đấu •{' '}
+              <b>
+                {endVote.yesCount ?? 0}/{endVote.totalVoters ?? 0}
+              </b>{' '}
+              đồng ý (cần &gt; 50%)
             </p>
           </div>
-          <button
-            type="button"
-            className="primary start-game-btn"
-            disabled={!canStartGame}
-            onClick={startGame}
-          >
-            <Play size={16} />
-            {startingGame ? 'Đang bắt đầu...' : 'Bắt đầu ván đấu'}
-          </button>
+          {isEligibleHumanVoter && (
+            <div className="end-vote-actions">
+              <button
+                type="button"
+                className={`end-vote-btn yes ${myEndVoteChoice === 'YES' ? 'selected' : ''}`}
+                disabled={myEndVoteChoice === 'YES'}
+                onClick={() => castEndVote(true)}
+              >
+                <Check size={15} />
+                Đồng ý kết thúc
+              </button>
+              <button
+                type="button"
+                className={`end-vote-btn no ${myEndVoteChoice === 'NO' ? 'selected' : ''}`}
+                disabled={myEndVoteChoice === 'NO'}
+                onClick={() => castEndVote(false)}
+              >
+                <X size={15} />
+                Tiếp tục chơi
+              </button>
+            </div>
+          )}
         </section>
       )}
 
@@ -2087,7 +2543,9 @@ export default function GameRoomPage() {
                 Người chơi ({gameState.players.length}/{gameState.maxPlayers})
               </span>
               <b>
-                Turn #{gameState.turnId}/{gameState.maxTurns || 80}
+                {isEndlessMode
+                  ? `Turn #${gameState.turnId} • Vô tận`
+                  : `Turn #${gameState.turnId}/${gameState.maxTurns || 80}`}
               </b>
             </div>
             <div className="players-list">
@@ -2259,8 +2717,10 @@ export default function GameRoomPage() {
               </span>
             </div>
             <b>
-              Quỹ: {formatMoney(gameState.jackpotPool || 100000)} • Turn #{gameState.turnId}/
-              {gameState.maxTurns || 80}
+              Quỹ: {formatMoney(gameState.jackpotPool || 100000)} •{' '}
+              {isEndlessMode
+                ? `Turn #${gameState.turnId} (Vô tận)`
+                : `Turn #${gameState.turnId}/${gameState.maxTurns || 80}`}
             </b>
           </div>
         </section>

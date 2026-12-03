@@ -10,6 +10,7 @@ import model.Dice;
 import model.GameRoom;
 import model.Player;
 import model.PlayerStatus;
+import model.RoomSettings;
 import model.RoomStatus;
 import model.event.ContinentalDriftEvent;
 import model.event.EarthquakeEvent;
@@ -41,6 +42,7 @@ import model.tile.UtilityProperty;
 import server.controller.AuthRestController;
 import server.controller.GameWebSocketController;
 import server.controller.RoomRestController;
+import server.database.MatchHistoryDAO;
 import server.gateway.ApiGatewayServer;
 import server.gateway.GatewayConfig;
 import server.persistence.UserRepository;
@@ -57,6 +59,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -99,7 +103,7 @@ public class FullSystemTestRunner {
 
     private void runAll() {
         System.out.println("==================================================================");
-        System.out.println("  MONOPOLY FULL SYSTEM TEST RUNNER (PURE JDK - SUITES A..E)");
+        System.out.println("  MONOPOLY FULL SYSTEM TEST RUNNER (PURE JDK - SUITES A..I)");
         System.out.println("==================================================================");
 
         // Suite A — Core Domain OOP & Engine
@@ -215,6 +219,18 @@ public class FullSystemTestRunner {
                 this::testSuiteH_SingleSessionConflictTakeoverAndLogout);
         runTest("Suite H", "AFK 10 consecutive turns -> AFK_SURRENDER, bonus roll exemption & manual action resets AFK to 0",
                 this::testSuiteH_Afk10TurnsAndBonusRollExemption);
+
+        // Suite I — Room Password, In-Room Settings, Win Conditions, Endless Vote-to-End & MatchHistoryDAO
+        runTest("Suite I", "Room password: hasPassword=true, wrong/missing -> 422 INVALID_ROOM_PASSWORD, right -> 200",
+                this::testSuiteI_RoomPasswordCreateAndJoin);
+        runTest("Suite I", "In-room settings: non-host 422, host updates bots/win conditions/endlessMode, PLAYING rejected",
+                this::testSuiteI_InRoomSettingsRestAndPlayingReject);
+        runTest("Suite I", "Win conditions respected: disabled THREE_RAILROADS & endlessMode skips turn 80",
+                this::testSuiteI_WinConditionsAndEndlessTurnLimit);
+        runTest("Suite I", "Endless Vote-to-End: 2-human fail/cooldown 3 rounds/pass & 1-human+bot instant pass",
+                this::testSuiteI_EndlessVoteToEndLifecycle);
+        runTest("Suite I", "MatchHistoryDAO & schema.sql compile and schema verification",
+                this::testSuiteI_MatchHistoryDaoAndSchema);
 
         printSummaryAndExit();
     }
@@ -3909,11 +3925,295 @@ public class FullSystemTestRunner {
             } else {
                 assertEquals("AFK_SURRENDER", to.getCode(), "10th consecutive timeout triggers AFK_SURRENDER");
                 assertEquals(PlayerStatus.BANKRUPT, p1.getStatus(), "p1 set to BANKRUPT (not GHOST) on AFK_SURRENDER");
-                assertTrue(events.stream().anyMatch(e -> e.getType() == EngineEvent.Type.PLAYER_SURRENDERED
+                    assertTrue(events.stream().anyMatch(e -> e.getType() == EngineEvent.Type.PLAYER_SURRENDERED
                         && "AFK_LIMIT".equals(e.getData().get("reason"))),
                         "PLAYER_SURRENDERED emitted with reason=AFK_LIMIT");
             }
         }
+    }
+
+    // =========================================================================
+    // SUITE I: ROOM PASSWORD, IN-ROOM SETTINGS, WIN CONDITIONS, ENDLESS VOTE & DB
+    // =========================================================================
+
+    private void testSuiteI_RoomPasswordCreateAndJoin() throws Exception {
+        try (GatewayHarness gw = startGateway("dev", null)) {
+            int port = gw.port;
+            AuthUser host = registerViaRest(port, "pwHost", "pass1234", "PW Host");
+            AuthUser guest = registerViaRest(port, "pwGuest", "pass1234", "PW Guest");
+            Map<String, String> hHost = Map.of("Authorization", "Bearer " + host.token);
+            Map<String, String> hGuest = Map.of("Authorization", "Bearer " + guest.token);
+
+            HttpResponse createRes = RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms", hHost,
+                    "{\"roomName\":\"Private Room\",\"maxPlayers\":4,\"password\":\"secret99\"}");
+            assertEquals(201, createRes.statusCode, "Create password room -> 201");
+            Map<String, Object> summary = MiniJson.parseObject((String) MiniJson.parseObject(createRes.body).get("payload"));
+            String roomId = (String) summary.get("roomId");
+            assertEquals(Boolean.TRUE, summary.get("hasPassword"), "Summary hasPassword == true");
+
+            HttpResponse listRes = RawHttpClient.request("127.0.0.1", port, "GET", "/api/v1/rooms", hGuest, null);
+            assertEquals(200, listRes.statusCode, "List rooms -> 200");
+            List<Object> rooms = MiniJson.parseArray((String) MiniJson.parseObject(listRes.body).get("payload"));
+            assertEquals(1, rooms.size(), "1 room in list");
+            assertEquals(Boolean.TRUE, ((Map<?, ?>) rooms.get(0)).get("hasPassword"), "List item hasPassword == true");
+
+            // Join without password -> 422 INVALID_ROOM_PASSWORD
+            HttpResponse missingPw = RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms/" + roomId + "/join", hGuest, "{}");
+            assertEquals(422, missingPw.statusCode, "Join without password -> 422");
+            assertEquals("INVALID_ROOM_PASSWORD", extractErrorCode(missingPw.body), "Error code INVALID_ROOM_PASSWORD (missing)");
+
+            // Join with wrong password -> 422 INVALID_ROOM_PASSWORD
+            HttpResponse wrongPw = RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms/" + roomId + "/join", hGuest,
+                    "{\"password\":\"wrongpass\"}");
+            assertEquals(422, wrongPw.statusCode, "Join with wrong password -> 422");
+            assertEquals("INVALID_ROOM_PASSWORD", extractErrorCode(wrongPw.body), "Error code INVALID_ROOM_PASSWORD (wrong)");
+
+            // Join with right password -> 200
+            HttpResponse rightPw = RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms/" + roomId + "/join", hGuest,
+                    "{\"password\":\"secret99\"}");
+            assertEquals(200, rightPw.statusCode, "Join with right password -> 200");
+            Map<String, Object> joinedSummary = MiniJson.parseObject((String) MiniJson.parseObject(rightPw.body).get("payload"));
+            assertEquals(2L, ((Number) joinedSummary.get("currentPlayers")).longValue(), "2 players after joining with right password");
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void testSuiteI_InRoomSettingsRestAndPlayingReject() throws Exception {
+        try (GatewayHarness gw = startGateway("dev", null)) {
+            int port = gw.port;
+            AuthUser host = registerViaRest(port, "setHost", "pass1234", "Settings Host");
+            AuthUser guest = registerViaRest(port, "setGuest", "pass1234", "Settings Guest");
+            Map<String, String> hHost = Map.of("Authorization", "Bearer " + host.token);
+            Map<String, String> hGuest = Map.of("Authorization", "Bearer " + guest.token);
+
+            HttpResponse createRes = RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms", hHost,
+                    "{\"roomName\":\"Settings Room\",\"maxPlayers\":4}");
+            assertEquals(201, createRes.statusCode, "Create room -> 201");
+            String roomId = (String) MiniJson.parseObject((String) MiniJson.parseObject(createRes.body).get("payload")).get("roomId");
+
+            assertEquals(200, RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms/" + roomId + "/join", hGuest, "{}").statusCode,
+                    "Guest joins");
+
+            String settingsBody = "{\"botCount\":2,\"settings\":{\"endlessMode\":true,\"winTwoHotelMonopolies\":false,"
+                    + "\"winThreeRailroads\":false,\"winThreeColorMonopolies\":true,\"winTurnLimit\":false,\"maxTurns\":120}}";
+
+            // Non-host rejected 422
+            HttpResponse nonHostRes = RawHttpClient.request("127.0.0.1", port, "POST",
+                    "/api/v1/rooms/" + roomId + "/settings", hGuest, settingsBody);
+            assertEquals(422, nonHostRes.statusCode, "Non-host settings update -> 422");
+
+            // Host updates bots + win conditions + endlessMode -> 200
+            HttpResponse hostRes = RawHttpClient.request("127.0.0.1", port, "POST",
+                    "/api/v1/rooms/" + roomId + "/settings", hHost, settingsBody);
+            assertEquals(200, hostRes.statusCode, "Host settings update -> 200");
+            assertEquals("ROOM_SETTINGS_UPDATED", MiniJson.parseObject(hostRes.body).get("type"), "Type ROOM_SETTINGS_UPDATED");
+
+            HttpResponse snapRes = RawHttpClient.request("127.0.0.1", port, "GET", "/api/v1/rooms/" + roomId + "/snapshot", hHost, null);
+            assertEquals(200, snapRes.statusCode, "Get snapshot -> 200");
+            Map<String, Object> snap = MiniJson.parseObject((String) MiniJson.parseObject(snapRes.body).get("payload"));
+            List<?> players = (List<?>) snap.get("players");
+            assertEquals(4, players.size(), "2 humans + 2 bots = 4 players");
+            Map<String, Object> settings = (Map<String, Object>) snap.get("settings");
+            assertNotNull(settings, "Snapshot contains settings");
+            assertEquals(Boolean.TRUE, settings.get("endlessMode"), "endlessMode == true");
+            assertEquals(Boolean.FALSE, settings.get("winTwoHotelMonopolies"), "winTwoHotelMonopolies == false");
+            assertEquals(Boolean.FALSE, settings.get("winThreeRailroads"), "winThreeRailroads == false");
+            assertEquals(Boolean.TRUE, settings.get("winThreeColorMonopolies"), "winThreeColorMonopolies == true");
+
+            // Start game -> settings update rejected 422 when PLAYING
+            assertEquals(200, RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms/" + roomId + "/start", hHost, "{}").statusCode,
+                    "Host starts game -> 200");
+            HttpResponse playingRes = RawHttpClient.request("127.0.0.1", port, "POST",
+                    "/api/v1/rooms/" + roomId + "/settings", hHost, "{\"botCount\":0,\"endlessMode\":false}");
+            assertEquals(422, playingRes.statusCode, "Settings update when PLAYING -> 422");
+        }
+    }
+
+    private void testSuiteI_WinConditionsAndEndlessTurnLimit() {
+        // 1. Disabling THREE_RAILROADS prevents 3-railroad instant win
+        {
+            GameRoom room = new GameRoom("suite-i-no-rr", "No 3RR Win", 2);
+            RoomSettings s = new RoomSettings();
+            s.setWinThreeRailroads(false);
+            room.setSettings(s);
+
+            Player p1 = new Player("irr-1", "RailUser", 2_000_000);
+            Player p2 = new Player("irr-2", "Other", 2_000_000);
+            room.addPlayer(p1);
+            room.addPlayer(p2);
+            GameEngine engine = new GameEngine(room);
+            assertTrue(engine.startGame(), "Start game with winThreeRailroads=false");
+
+            p1.receivePropertyInternal((PropertyTile) room.getBoard().getTile(5));
+            p1.receivePropertyInternal((PropertyTile) room.getBoard().getTile(15));
+            p1.setPosition(20);
+            room.setForcedDiceValue(5); // -> #25 B&O Railroad
+            engine.rollDice(room.getId(), p1.getId(), room.getTurnId(), "i-rr-roll");
+            ActionResult buy3rd = engine.buyProperty(room.getId(), p1.getId(), room.getTurnId(), "i-rr-buy");
+            assertTrue(buy3rd.isSuccess(), "Buying 3rd railroad succeeds");
+            assertEquals(RoomStatus.PLAYING, room.getStatus(), "Game stays PLAYING when THREE_RAILROADS disabled");
+            assertTrue(room.getWinnerId() == null || room.getWinnerId().isEmpty(),
+                    "No winner when THREE_RAILROADS disabled");
+        }
+
+        // 2. endlessMode=true does not end at turn 80
+        {
+            GameRoom room = new GameRoom("suite-i-endless-80", "Endless 80", 2);
+            RoomSettings s = new RoomSettings();
+            s.setEndlessMode(true);
+            s.setWinTurnLimit(true);
+            s.setMaxTurns(80);
+            room.setSettings(s);
+
+            Player p1 = new Player("ie-1", "P1", 1_000_000);
+            Player p2 = new Player("ie-2", "P2", 4_500_000);
+            room.addPlayer(p1);
+            room.addPlayer(p2);
+            while (room.getTurnId() < 80) {
+                room.nextTurn();
+            }
+            assertEquals(80, room.getTurnId(), "At turn #80");
+            GameEngine engine = new GameEngine(room);
+            assertTrue(engine.startGame(), "Start endless game at turn 80");
+            Player cur = room.getCurrentPlayer();
+            room.setForcedDiceValue(3);
+            engine.rollDice(room.getId(), cur.getId(), room.getTurnId(), "i-80-roll");
+            ActionResult end = engine.endTurn(room.getId(), cur.getId(), room.getTurnId(), "i-80-end");
+            assertTrue(end.isSuccess(), "endTurn at turn 80 succeeds");
+            assertEquals(RoomStatus.PLAYING, room.getStatus(), "endlessMode=true does not end at turn 80");
+            assertTrue(room.getTurnId() >= 81, "Turn advances past 80 in endlessMode");
+        }
+    }
+
+    private void testSuiteI_EndlessVoteToEndLifecycle() {
+        // Part A: 2-human room -> 1st YES (50%), 2nd NO -> END_VOTE_FAILED + cooldown 3 rounds -> 3 complete rounds -> 2/2 YES -> ENDLESS_VOTE_ENDED
+        {
+            GameRoom room = new GameRoom("suite-i-vote-2h", "Endless 2H", 2);
+            RoomSettings s = new RoomSettings();
+            s.setEndlessMode(true);
+            room.setSettings(s);
+
+            Player p1 = new Player("ev-1", "Human1", 2_500_000);
+            Player p2 = new Player("ev-2", "Human2", 1_500_000);
+            room.addPlayer(p1);
+            room.addPlayer(p2);
+
+            GameEngine engine = new GameEngine(room);
+            List<EngineEvent> events = new CopyOnWriteArrayList<>();
+            engine.addEventListener(events::add);
+            assertTrue(engine.startGame(), "Start 2-human endless room");
+
+            // 1st YES (1/2 = 50%, not >50%)
+            ActionResult startVote = engine.startEndVote(room.getId(), p1.getId(), "ev-start-1");
+            assertTrue(startVote.isSuccess(), "startEndVote succeeds");
+            assertTrue(events.stream().anyMatch(e -> e.getType() == EngineEvent.Type.END_VOTE_STARTED), "END_VOTE_STARTED emitted");
+            assertEquals(RoomStatus.PLAYING, room.getStatus(), "Still PLAYING at 1/2 YES (50%)");
+
+            // 2nd NO -> END_VOTE_FAILED + cooldownRoundsRemaining == 3
+            ActionResult voteNo = engine.castEndVote(room.getId(), p2.getId(), false, "ev-no-1");
+            assertTrue(voteNo.isSuccess(), "castEndVote(false) succeeds");
+            assertTrue(events.stream().anyMatch(e -> e.getType() == EngineEvent.Type.END_VOTE_FAILED), "END_VOTE_FAILED emitted");
+            GameEngine.EndVoteSnapshot snapAfterFail = engine.getEndVoteSnapshot();
+            assertNotNull(snapAfterFail, "EndVoteSnapshot present in endless PLAYING");
+            assertFalse(snapAfterFail.isActive(), "Vote no longer active after failure");
+            assertEquals(3, snapAfterFail.getCooldownRoundsRemaining(), "cooldownRoundsRemaining == 3");
+
+            // Attempting vote before 3 complete rounds -> END_VOTE_COOLDOWN
+            ActionResult cooldownReject = engine.startEndVote(room.getId(), p1.getId(), "ev-cd-0");
+            assertFalse(cooldownReject.isSuccess(), "Vote during cooldown rejected");
+            assertEquals("END_VOTE_COOLDOWN", cooldownReject.getCode(), "Code END_VOTE_COOLDOWN");
+
+            // Advance 2 complete rounds (still in cooldown: 3 - 2 = 1)
+            for (int r = 0; r < 2; r++) {
+                for (int t = 0; t < 2; t++) {
+                    Player cur = room.getCurrentPlayer();
+                    int tid = room.getTurnId();
+                    room.setForcedDiceValue(3); // 1+2 non-double
+                    engine.rollDice(room.getId(), cur.getId(), tid, "ev-adv-" + r + "-" + t + "-r");
+                    if (engine.getEffectivePhase() == TurnPhase.AWAITING_DECISION) {
+                        engine.endTurn(room.getId(), cur.getId(), tid, "ev-adv-" + r + "-" + t + "-e");
+                    }
+                }
+            }
+            assertEquals(2, room.getCompletedRounds(), "2 completed rounds after 2x2 turns");
+            assertEquals(1, engine.getEndVoteSnapshot().getCooldownRoundsRemaining(), "cooldownRoundsRemaining == 1 after 2 rounds");
+            assertEquals("END_VOTE_COOLDOWN", engine.startEndVote(room.getId(), p1.getId(), "ev-cd-2").getCode(),
+                    "Still rejected at 2 completed rounds");
+
+            // Advance 3rd complete round -> clears cooldown
+            for (int t = 0; t < 2; t++) {
+                Player cur = room.getCurrentPlayer();
+                int tid = room.getTurnId();
+                room.setForcedDiceValue(3);
+                engine.rollDice(room.getId(), cur.getId(), tid, "ev-adv3-" + t + "-r");
+                if (engine.getEffectivePhase() == TurnPhase.AWAITING_DECISION) {
+                    engine.endTurn(room.getId(), cur.getId(), tid, "ev-adv3-" + t + "-e");
+                }
+            }
+            assertEquals(3, room.getCompletedRounds(), "3 completed rounds");
+            assertEquals(0, engine.getEndVoteSnapshot().getCooldownRoundsRemaining(), "Cooldown cleared at 3 complete rounds");
+
+            // 2/2 YES (>50%) -> GAME_FINISHED with ENDLESS_VOTE_ENDED
+            assertTrue(engine.startEndVote(room.getId(), p1.getId(), "ev-start-2").isSuccess(), "2nd vote starts");
+            assertTrue(engine.castEndVote(room.getId(), p2.getId(), true, "ev-yes-2").isSuccess(), "2nd player votes YES");
+            assertEquals(RoomStatus.FINISHED, room.getStatus(), "Room FINISHED after 2/2 YES");
+            assertEquals("ENDLESS_VOTE_ENDED", room.getWinReason(), "Win reason is ENDLESS_VOTE_ENDED");
+            assertEquals("ev-1", room.getWinnerId(), "Richest active player wins");
+            assertTrue(events.stream().anyMatch(e -> e.getType() == EngineEvent.Type.END_VOTE_PASSED), "END_VOTE_PASSED emitted");
+            assertTrue(events.stream().anyMatch(e -> e.getType() == EngineEvent.Type.GAME_FINISHED), "GAME_FINISHED emitted");
+        }
+
+        // Part B: 1-human + bot room passes immediately (1/1 > 50%)
+        {
+            GameRoom room = new GameRoom("suite-i-vote-1hb", "Endless 1H+Bot", 2);
+            RoomSettings s = new RoomSettings();
+            s.setEndlessMode(true);
+            room.setSettings(s);
+
+            Player human = new Player("evb-h", "SoloHuman", 2_000_000);
+            Player bot = new Player("evb-b", "Bot1", 3_000_000);
+            bot.setBot(true);
+            room.addPlayer(human);
+            room.addPlayer(bot);
+
+            GameEngine engine = new GameEngine(room);
+            assertTrue(engine.startGame(), "Start 1-human + bot endless room");
+
+            ActionResult voteRes = engine.startEndVote(room.getId(), human.getId(), "evb-start");
+            assertTrue(voteRes.isSuccess(), "1-human startEndVote passes immediately");
+            assertEquals(RoomStatus.FINISHED, room.getStatus(), "1/1 > 50% finishes immediately");
+            assertEquals("ENDLESS_VOTE_ENDED", room.getWinReason(), "Win reason is ENDLESS_VOTE_ENDED");
+        }
+    }
+
+    private void testSuiteI_MatchHistoryDaoAndSchema() throws Exception {
+        MatchHistoryDAO dao = new MatchHistoryDAO();
+        assertNotNull(dao, "MatchHistoryDAO instantiated");
+        MatchHistoryDAO.MatchParticipantInput sample = new MatchHistoryDAO.MatchParticipantInput(
+                1, "PlayerOne", false, "ACTIVE", 2_000_000, 3_500_000, 4, 1, 1000, 1025);
+        assertEquals("PlayerOne", sample.playerName(), "MatchParticipantInput record accessible");
+
+        assertNotNull(MatchHistoryDAO.class.getMethod("recordFullMatch",
+                String.class, String.class, Integer.class, int.class, int.class,
+                boolean.class, boolean.class, String.class, int.class, int.class,
+                Integer.class, String.class, String.class, String.class,
+                java.sql.Timestamp.class, List.class), "recordFullMatch signature present");
+        assertNotNull(MatchHistoryDAO.class.getMethod("getRecentMatchesForUser", int.class, int.class),
+                "getRecentMatchesForUser signature present");
+
+        Path schemaPath = Path.of("Monopoly", "src", "server", "database", "schema.sql");
+        if (!Files.exists(schemaPath)) {
+            schemaPath = Path.of("src", "server", "database", "schema.sql");
+        }
+        assertTrue(Files.exists(schemaPath), "schema.sql exists at " + schemaPath);
+        String sql = Files.readString(schemaPath, StandardCharsets.UTF_8);
+        assertTrue(sql.contains("CREATE TABLE IF NOT EXISTS matches"), "schema.sql defines matches table");
+        assertTrue(sql.contains("CREATE TABLE IF NOT EXISTS match_participants"), "schema.sql defines match_participants table");
+        assertTrue(sql.contains("endless_mode"), "matches table has endless_mode");
+        assertTrue(sql.contains("has_password"), "matches table has has_password");
+        assertTrue(sql.contains("win_conditions_json"), "matches table has win_conditions_json");
+        assertTrue(sql.contains("total_rounds"), "matches table has total_rounds");
+        assertTrue(sql.contains("win_reason"), "matches table has win_reason");
     }
 
     private static List<Map<String, Object>> completeOrderRoll(

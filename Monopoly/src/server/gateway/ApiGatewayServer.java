@@ -3,12 +3,14 @@ package server.gateway;
 import engine.GameEngine;
 import model.GameRoom;
 import model.Player;
+import model.RoomSettings;
 import network.GameMessage;
 import server.controller.AuthRestController;
 import server.controller.GameWebSocketController;
 import server.controller.RoomRestController;
 import server.database.Connector;
 import server.database.EloDAO;
+import server.database.MatchHistoryDAO;
 import server.exception.GlobalExceptionHandler;
 import server.persistence.UserAccount;
 import server.persistence.UserRepository;
@@ -505,6 +507,15 @@ public class ApiGatewayServer {
                         ? String.format("Ván đấu kết thúc! %s chiến thắng (%s).", winnerName, winReasonLabel)
                         : "Ván đấu đã kết thúc!";
             }
+            case END_VOTE_STARTED -> actorName + " đã khởi tạo bỏ phiếu kết thúc ván đấu (cần > 50% đồng ý).";
+            case END_VOTE_UPDATED -> {
+                boolean agree = "true".equalsIgnoreCase(data.getOrDefault("agree", "false"));
+                yield actorName + (agree
+                        ? " đã bỏ phiếu ĐỒNG Ý kết thúc ván đấu."
+                        : " đã bỏ phiếu KHÔNG đồng ý kết thúc ván đấu.");
+            }
+            case END_VOTE_PASSED -> "Bỏ phiếu kết thúc ván đấu thành công (> 50% đồng ý)!";
+            case END_VOTE_FAILED -> "Bỏ phiếu kết thúc ván đấu thất bại. Chờ đủ 3 vòng để bỏ phiếu lại.";
             default -> null;
         };
     }
@@ -1043,6 +1054,31 @@ public class ApiGatewayServer {
                 ));
                 stompBroker.broadcastRoomSnapshot(roomId);
             }
+            case END_VOTE_STARTED, END_VOTE_UPDATED, END_VOTE_PASSED, END_VOTE_FAILED -> {
+                GameEngine engine = roomManagerService.getEngine(roomId);
+                GameEngine.EndVoteSnapshot snap = engine != null ? engine.getEndVoteSnapshot() : null;
+                Map<String, Object> payloadMap = new java.util.LinkedHashMap<>();
+                if (snap != null) {
+                    payloadMap.put("active", snap.isActive());
+                    payloadMap.put("voteId", snap.getVoteId());
+                    payloadMap.put("initiatorId", snap.getInitiatorId());
+                    payloadMap.put("totalVoters", snap.getTotalVoters());
+                    payloadMap.put("yesCount", snap.getYesCount());
+                    payloadMap.put("noCount", snap.getNoCount());
+                    payloadMap.put("yesVoterIds", snap.getYesVoterIds());
+                    payloadMap.put("noVoterIds", snap.getNoVoterIds());
+                    payloadMap.put("cooldownRoundsRemaining", snap.getCooldownRoundsRemaining());
+                    payloadMap.put("cooldownUntilRound", snap.getCooldownUntilRound());
+                    payloadMap.put("deadlineEpochMs", snap.getDeadlineEpochMs());
+                } else if (data != null) {
+                    payloadMap.putAll(data);
+                }
+                String senderId = playerId.isEmpty() ? "SERVER" : playerId;
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        type.name(), senderId, roomId, turnId, SimpleJson.stringify(payloadMap)
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
             default -> {
             }
         }
@@ -1338,6 +1374,32 @@ public class ApiGatewayServer {
                 return;
             }
 
+            // GET /api/v1/matches/history | /api/matches/history (JWT required)
+            if ("GET".equals(method) && ("/api/v1/matches/history".equals(path) || "/api/matches/history".equals(path))) {
+                String userId = requireAuthenticatedUserId(authHeader, null, out, keepAlive);
+                if (userId == null) return;
+
+                String jsonPayload = "[]";
+                if (Connector.isConfigured()) {
+                    try {
+                        int numericUserId = Integer.parseInt(userId);
+                        int limit = 20;
+                        String rawLimit = request.getQueryParams().get("limit");
+                        if (rawLimit != null && !rawLimit.isBlank()) {
+                            limit = Integer.parseInt(rawLimit.trim());
+                        }
+                        java.util.List<Map<String, Object>> matches =
+                                new MatchHistoryDAO().getRecentMatchesForUser(numericUserId, limit);
+                        jsonPayload = SimpleJson.stringify(matches);
+                    } catch (Exception ignored) {
+                        jsonPayload = "[]";
+                    }
+                }
+                GameMessage res = new GameMessage("MATCH_HISTORY", userId, null, 0, jsonPayload);
+                HttpResponseWriter.writeGameMessage(out, 200, res, keepAlive);
+                return;
+            }
+
             // POST /api/v1/rooms | /api/rooms (JWT required)
             if ("POST".equals(method) && ("/api/v1/rooms".equals(path) || "/api/rooms".equals(path))) {
                 String hostUserId = requireAuthenticatedUserId(authHeader, null, out, keepAlive);
@@ -1352,9 +1414,10 @@ public class ApiGatewayServer {
                     maxPlayers = (parsedMax != null) ? parsedMax : -1;
                 }
                 int botCount = SimpleJson.getInt(body, "botCount", 0);
+                String password = SimpleJson.getString(body, "password");
                 String hostDisplayName = resolveDisplayName(hostUserId, authHeader, null);
 
-                GameMessage res = roomController.createRoom(roomName, maxPlayers, hostUserId, hostDisplayName, botCount);
+                GameMessage res = roomController.createRoom(roomName, maxPlayers, hostUserId, hostDisplayName, botCount, password);
                 int status = "ERROR".equals(res.getType()) ? HttpResponseWriter.mapErrorStatus(res) : 201;
                 HttpResponseWriter.writeGameMessage(out, status, res, keepAlive);
                 return;
@@ -1437,14 +1500,50 @@ public class ApiGatewayServer {
             Map<String, Object> body = parseJsonBody(request, out, keepAlive);
             if (body == null) return;
             String requestedName = SimpleJson.getString(body, "userName");
+            String password = SimpleJson.getString(body, "password");
             String resolvedName = resolveDisplayName(userId, authHeader, requestedName);
 
-            GameMessage res = roomController.joinRoom(roomId, userId, resolvedName);
+            GameMessage res = roomController.joinRoom(roomId, userId, resolvedName, password);
             if ("ERROR".equals(res.getType())) {
                 HttpResponseWriter.writeGameMessage(out, HttpResponseWriter.mapErrorStatus(res), res, keepAlive);
                 return;
             }
             roomManagerService.appendRoomLog(roomId, resolvedName + " đã tham gia phòng.");
+            stompBroker.broadcastToRoom(roomId, res);
+            stompBroker.broadcastRoomSnapshot(roomId);
+            HttpResponseWriter.writeGameMessage(out, 200, res, keepAlive);
+            return;
+        }
+
+        if ("POST".equals(method) && "settings".equals(action)) {
+            String userId = requireAuthenticatedUserId(authHeader, roomId, out, keepAlive);
+            if (userId == null) return;
+
+            Map<String, Object> body = parseJsonBody(request, out, keepAlive);
+            if (body == null) return;
+            int botCount = SimpleJson.getInt(body, "botCount", 0);
+            Map<String, Object> settingsMap = SimpleJson.getObject(body, "settings");
+            RoomSettings newSettings = new RoomSettings();
+            if (settingsMap != null) {
+                Boolean endlessMode = SimpleJson.getBoolean(settingsMap, "endlessMode");
+                if (endlessMode != null) newSettings.setEndlessMode(endlessMode);
+                Boolean winTwoHotels = SimpleJson.getBoolean(settingsMap, "winTwoHotelMonopolies");
+                if (winTwoHotels != null) newSettings.setWinTwoHotelMonopolies(winTwoHotels);
+                Boolean winThreeRailroads = SimpleJson.getBoolean(settingsMap, "winThreeRailroads");
+                if (winThreeRailroads != null) newSettings.setWinThreeRailroads(winThreeRailroads);
+                Boolean winThreeColors = SimpleJson.getBoolean(settingsMap, "winThreeColorMonopolies");
+                if (winThreeColors != null) newSettings.setWinThreeColorMonopolies(winThreeColors);
+                Boolean winTurnLimit = SimpleJson.getBoolean(settingsMap, "winTurnLimit");
+                if (winTurnLimit != null) newSettings.setWinTurnLimit(winTurnLimit);
+                Integer maxTurns = SimpleJson.getInteger(settingsMap, "maxTurns");
+                if (maxTurns != null) newSettings.setMaxTurns(maxTurns);
+            }
+
+            GameMessage res = roomController.updateRoomSettings(roomId, userId, botCount, newSettings);
+            if ("ERROR".equals(res.getType())) {
+                HttpResponseWriter.writeGameMessage(out, HttpResponseWriter.mapErrorStatus(res), res, keepAlive);
+                return;
+            }
             stompBroker.broadcastToRoom(roomId, res);
             stompBroker.broadcastRoomSnapshot(roomId);
             HttpResponseWriter.writeGameMessage(out, 200, res, keepAlive);
@@ -1686,6 +1785,111 @@ public class ApiGatewayServer {
                 new EloDAO().recordMultiplayerMatch(winnerId, numericLosers);
             }
         } catch (Exception ignored) {
+        }
+        recordFullMatchToDatabase(room, winnerIdStr);
+    }
+
+    private void recordFullMatchToDatabase(GameRoom room, String winnerIdStr) {
+        if (room == null || !Connector.isConfigured()) {
+            return;
+        }
+        try {
+            String roomId;
+            String roomName;
+            Integer hostUserId = parseNullableInt(roomManagerService.getHostUserId(room.getId()));
+            int maxPlayers;
+            int botCount = 0;
+            boolean endlessMode = false;
+            boolean hasPassword;
+            String winConditionsJson;
+            int totalTurns;
+            int totalRounds;
+            Integer winnerUserId = parseNullableInt(winnerIdStr);
+            String winnerName = null;
+            String winReason;
+            String winReasonLabel;
+            java.util.List<Player> snapshotPlayers;
+
+            synchronized (room) {
+                roomId = room.getId();
+                roomName = room.getName();
+                maxPlayers = room.getMaxPlayers();
+                hasPassword = room.hasPassword();
+                totalTurns = room.getTurnId();
+                totalRounds = room.getCompletedRounds();
+                winReason = room.getWinReason();
+                winReasonLabel = room.getWinReasonLabel();
+                RoomSettings s = room.getSettings();
+                if (s != null) {
+                    endlessMode = s.isEndlessMode();
+                    Map<String, Object> conds = new java.util.LinkedHashMap<>();
+                    conds.put("endlessMode", s.isEndlessMode());
+                    conds.put("winTwoHotelMonopolies", s.isWinTwoHotelMonopolies());
+                    conds.put("winThreeRailroads", s.isWinThreeRailroads());
+                    conds.put("winThreeColorMonopolies", s.isWinThreeColorMonopolies());
+                    conds.put("winTurnLimit", s.isWinTurnLimit());
+                    conds.put("maxTurns", s.getMaxTurns());
+                    winConditionsJson = SimpleJson.stringify(conds);
+                } else {
+                    winConditionsJson = null;
+                }
+                snapshotPlayers = new java.util.ArrayList<>(room.getPlayers());
+                for (Player p : snapshotPlayers) {
+                    if (p.isBot()) {
+                        botCount++;
+                    }
+                    if (winnerIdStr != null && winnerIdStr.equals(p.getId())) {
+                        winnerName = p.getName();
+                    }
+                }
+            }
+
+            snapshotPlayers.sort((a, b) -> {
+                boolean aWin = winnerIdStr != null && winnerIdStr.equals(a.getId());
+                boolean bWin = winnerIdStr != null && winnerIdStr.equals(b.getId());
+                if (aWin != bWin) return aWin ? -1 : 1;
+                boolean aBankrupt = a.getStatus() == model.PlayerStatus.BANKRUPT;
+                boolean bBankrupt = b.getStatus() == model.PlayerStatus.BANKRUPT;
+                if (aBankrupt != bBankrupt) return aBankrupt ? 1 : -1;
+                return Integer.compare(b.getNetWorth(), a.getNetWorth());
+            });
+
+            java.util.List<MatchHistoryDAO.MatchParticipantInput> participants = new java.util.ArrayList<>();
+            for (int i = 0; i < snapshotPlayers.size(); i++) {
+                Player p = snapshotPlayers.get(i);
+                Integer pUserId = p.isBot() ? null : parseNullableInt(p.getId());
+                participants.add(new MatchHistoryDAO.MatchParticipantInput(
+                        pUserId,
+                        p.getName(),
+                        p.isBot(),
+                        p.getStatus() != null ? p.getStatus().name() : "ACTIVE",
+                        p.getMoney(),
+                        p.getNetWorth(),
+                        p.getOwnedProperties() != null ? p.getOwnedProperties().size() : 0,
+                        i + 1,
+                        null,
+                        null
+                ));
+            }
+
+            new MatchHistoryDAO().recordFullMatch(
+                    roomId, roomName, hostUserId, maxPlayers, botCount,
+                    endlessMode, hasPassword, winConditionsJson,
+                    totalTurns, totalRounds, winnerUserId, winnerName,
+                    winReason, winReasonLabel, null, participants
+            );
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static Integer parseNullableInt(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (NumberFormatException ignored) {
+            return null;
         }
     }
 

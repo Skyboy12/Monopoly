@@ -106,7 +106,9 @@ public class Main {
         System.out.println("  POST http://localhost:" + port + "/api/v1/rooms/{roomId}/join");
         System.out.println("  POST http://localhost:" + port + "/api/v1/rooms/{roomId}/leave");
         System.out.println("  POST http://localhost:" + port + "/api/v1/rooms/{roomId}/surrender");
+        System.out.println("  POST http://localhost:" + port + "/api/v1/rooms/{roomId}/settings");
         System.out.println("  POST http://localhost:" + port + "/api/v1/rooms/{roomId}/start");
+        System.out.println("  GET  http://localhost:" + port + "/api/v1/matches/history");
         System.out.println("WebSocket STOMP Endpoint:");
         System.out.println("  WS   ws://localhost:" + port + "/ws");
     }

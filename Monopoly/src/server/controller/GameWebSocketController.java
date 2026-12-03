@@ -7,6 +7,7 @@ import model.Dice;
 import model.GameRoom;
 import model.Player;
 import model.PlayerStatus;
+import model.RoomSettings;
 import model.RoomStatus;
 import model.item.Inventory;
 import model.item.Item;
@@ -567,6 +568,59 @@ public class GameWebSocketController {
     }
 
     /**
+     * Endpoint: /app/room/{roomId}/start-end-vote
+     */
+    public GameMessage handleStartEndVote(String roomId, String playerId, GameEngine engine) {
+        if (engine == null) {
+            return buildError(roomId, playerId, 0, "ENGINE_NOT_FOUND", "Không tìm thấy GameEngine.");
+        }
+        GameRoom room = engine.getRoom();
+        int turnId;
+        synchronized (room) {
+            turnId = room.getTurnId();
+        }
+        ActionResult result = engine.startEndVote(roomId, playerId, "ENDVOTE-" + UUID.randomUUID());
+        if (!result.isSuccess()) {
+            return buildError(roomId, playerId, turnId, result.getCode(), result.getMessage());
+        }
+        String voteJson = buildEndVoteJson(engine.getEndVoteSnapshot());
+        synchronized (room) {
+            return new GameMessage("END_VOTE_STARTED", playerId, room.getId(), room.getTurnId(), voteJson);
+        }
+    }
+
+    /**
+     * Endpoint: /app/room/{roomId}/cast-end-vote
+     */
+    public GameMessage handleCastEndVote(String roomId, String playerId, boolean agree, GameEngine engine) {
+        if (engine == null) {
+            return buildError(roomId, playerId, 0, "ENGINE_NOT_FOUND", "Không tìm thấy GameEngine.");
+        }
+        GameRoom room = engine.getRoom();
+        int turnId;
+        synchronized (room) {
+            turnId = room.getTurnId();
+        }
+        ActionResult result = engine.castEndVote(roomId, playerId, agree, "CASTVOTE-" + UUID.randomUUID());
+        if (!result.isSuccess()) {
+            return buildError(roomId, playerId, turnId, result.getCode(), result.getMessage());
+        }
+        GameEngine.EndVoteSnapshot snap = engine.getEndVoteSnapshot();
+        String voteJson = buildEndVoteJson(snap);
+        synchronized (room) {
+            String msgType;
+            if ("END_VOTE_PASSED".equals(result.getCode()) || room.getStatus() == RoomStatus.FINISHED) {
+                msgType = "END_VOTE_PASSED";
+            } else if ("END_VOTE_FAILED".equals(result.getCode()) || (snap != null && !snap.isActive())) {
+                msgType = "END_VOTE_FAILED";
+            } else {
+                msgType = "END_VOTE_UPDATED";
+            }
+            return new GameMessage(msgType, playerId, room.getId(), room.getTurnId(), voteJson);
+        }
+    }
+
+    /**
      * Tạo bản chụp trạng thái phòng chơi (Snapshot DTO JSON) để đồng bộ cho toàn bộ Client hoặc khi Reconnect.
      */
     public GameMessage buildSnapshotMessage(GameEngine engine) {
@@ -618,6 +672,7 @@ public class GameWebSocketController {
         boolean upgradedThisTurn = engine.isUpgradedThisTurn();
         GameEngine.OrderRollSnapshot orderRollSnap = engine.getOrderRollSnapshot();
         GameEngine.GhostInterruptSnapshot ghostInterruptSnap = engine.getGhostInterruptSnapshot();
+        GameEngine.EndVoteSnapshot endVoteSnap = engine.getEndVoteSnapshot();
         GameRoom room = engine.getRoom();
         synchronized (room) {
             String resolvedHostId = hostId;
@@ -852,6 +907,10 @@ public class GameWebSocketController {
 
             String orderRollJson = buildOrderRollJson(orderRollSnap, safeDeadline);
             String ghostInterruptJson = buildGhostInterruptJson(ghostInterruptSnap, safeDeadline);
+            String settingsJson = buildSettingsJson(room.getSettings());
+            String endVoteJson = buildEndVoteJson(endVoteSnap);
+            RoomSettings settings = room.getSettings();
+            int effectiveMaxTurns = (settings != null) ? settings.getMaxTurns() : GameEngine.MAX_TURNS;
             int effectiveTimeoutSeconds = Math.max(1, turnTimeoutSeconds);
             if ("AWAITING_GHOST_INTERRUPT".equals(actionPhaseName) && ghostInterruptSnap != null) {
                 effectiveTimeoutSeconds = ghostInterruptSnap.getTimeoutSeconds();
@@ -860,14 +919,16 @@ public class GameWebSocketController {
             }
 
             String payload = String.format(
-                    "{\"roomId\":\"%s\",\"roomName\":\"%s\",\"hostId\":\"%s\",\"roomStatus\":\"%s\",\"maxPlayers\":%d,\"turnId\":%d,\"maxTurns\":%d,\"phase\":\"%s\",\"actionPhase\":\"%s\",\"botControl\":%b,\"currentPlayerId\":\"%s\",\"turnDeadlineEpochMs\":%d,\"serverTimeEpochMs\":%d,\"turnTimeoutSeconds\":%d,\"rentMultiplier\":%d,\"jackpotPool\":%d,\"forcedDiceValue\":%s,\"upgradeTileIndex\":%d,\"buyoutTileIndex\":%d,\"upgradedThisTurn\":%b,\"winnerId\":\"%s\",\"winReason\":\"%s\",\"winReasonLabel\":\"%s\",\"orderRoll\":%s,\"ghostInterrupt\":%s,\"activeEvents\":%s,\"lastDice\":%s,\"players\":%s,\"tiles\":%s,\"logs\":%s,\"timeline\":%s}",
+                    "{\"roomId\":\"%s\",\"roomName\":\"%s\",\"hostId\":\"%s\",\"roomStatus\":\"%s\",\"hasPassword\":%b,\"maxPlayers\":%d,\"turnId\":%d,\"completedRounds\":%d,\"maxTurns\":%d,\"phase\":\"%s\",\"actionPhase\":\"%s\",\"botControl\":%b,\"currentPlayerId\":\"%s\",\"turnDeadlineEpochMs\":%d,\"serverTimeEpochMs\":%d,\"turnTimeoutSeconds\":%d,\"rentMultiplier\":%d,\"jackpotPool\":%d,\"forcedDiceValue\":%s,\"upgradeTileIndex\":%d,\"buyoutTileIndex\":%d,\"upgradedThisTurn\":%b,\"winnerId\":\"%s\",\"winReason\":\"%s\",\"winReasonLabel\":\"%s\",\"settings\":%s,\"endVote\":%s,\"orderRoll\":%s,\"ghostInterrupt\":%s,\"activeEvents\":%s,\"lastDice\":%s,\"players\":%s,\"tiles\":%s,\"logs\":%s,\"timeline\":%s}",
                     SimpleJson.escape(room.getId()),
                     SimpleJson.escape(room.getName()),
                     SimpleJson.escape(resolvedHostId == null ? "" : resolvedHostId),
                     room.getStatus().name(),
+                    room.hasPassword(),
                     room.getMaxPlayers(),
                     room.getTurnId(),
-                    GameEngine.MAX_TURNS,
+                    room.getCompletedRounds(),
+                    effectiveMaxTurns,
                     phaseName,
                     actionPhaseName,
                     botControl,
@@ -884,6 +945,8 @@ public class GameWebSocketController {
                     SimpleJson.escape(room.getWinnerId()),
                     SimpleJson.escape(room.getWinReason()),
                     SimpleJson.escape(room.getWinReasonLabel()),
+                    settingsJson,
+                    endVoteJson,
                     orderRollJson,
                     ghostInterruptJson,
                     activeEventsJson,
@@ -942,6 +1005,37 @@ public class GameWebSocketController {
         root.put("deadlineEpochMs", deadlineEpochMs);
         root.put("eligibleGhostIds", snap.getEligibleGhostIds());
         root.put("passedGhostIds", snap.getPassedGhostIds());
+        return SimpleJson.stringify(root);
+    }
+
+    private static String buildSettingsJson(RoomSettings settings) {
+        RoomSettings safe = (settings != null) ? settings : new RoomSettings();
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("endlessMode", safe.isEndlessMode());
+        root.put("winTwoHotelMonopolies", safe.isWinTwoHotelMonopolies());
+        root.put("winThreeRailroads", safe.isWinThreeRailroads());
+        root.put("winThreeColorMonopolies", safe.isWinThreeColorMonopolies());
+        root.put("winTurnLimit", safe.isWinTurnLimit());
+        root.put("maxTurns", safe.getMaxTurns());
+        return SimpleJson.stringify(root);
+    }
+
+    private static String buildEndVoteJson(GameEngine.EndVoteSnapshot snap) {
+        if (snap == null) {
+            return "null";
+        }
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("active", snap.isActive());
+        root.put("voteId", snap.getVoteId());
+        root.put("initiatorId", snap.getInitiatorId());
+        root.put("totalVoters", snap.getTotalVoters());
+        root.put("yesCount", snap.getYesCount());
+        root.put("noCount", snap.getNoCount());
+        root.put("yesVoterIds", snap.getYesVoterIds());
+        root.put("noVoterIds", snap.getNoVoterIds());
+        root.put("cooldownRoundsRemaining", snap.getCooldownRoundsRemaining());
+        root.put("cooldownUntilRound", snap.getCooldownUntilRound());
+        root.put("deadlineEpochMs", snap.getDeadlineEpochMs());
         return SimpleJson.stringify(root);
     }
 

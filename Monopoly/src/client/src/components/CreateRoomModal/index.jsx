@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Eye, EyeOff, Lock } from 'lucide-react'
 
 export default function CreateRoomModal({
   open,
@@ -9,18 +10,11 @@ export default function CreateRoomModal({
 }) {
   const [roomName, setRoomName] = useState('')
   const [maxPlayers, setMaxPlayers] = useState(4)
-  const [botCount, setBotCount] = useState(0)
+  const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [localError, setLocalError] = useState('')
 
   if (!open) return null
-
-  const handleMaxPlayersChange = (val) => {
-    const nextMax = Number(val)
-    setMaxPlayers(nextMax)
-    if (botCount >= nextMax) {
-      setBotCount(Math.max(0, nextMax - 1))
-    }
-  }
 
   const handleSubmit = (event) => {
     event.preventDefault()
@@ -30,10 +24,11 @@ export default function CreateRoomModal({
       return
     }
     setLocalError('')
+    const trimmedPassword = password.trim()
     onCreate({
       roomName: trimmed,
       maxPlayers: Number(maxPlayers),
-      botCount: Number(botCount),
+      ...(trimmedPassword ? { password: trimmedPassword } : {}),
     })
   }
 
@@ -66,7 +61,7 @@ export default function CreateRoomModal({
           Số người tối đa
           <select
             value={maxPlayers}
-            onChange={(event) => handleMaxPlayersChange(event.target.value)}
+            onChange={(event) => setMaxPlayers(Number(event.target.value))}
           >
             <option value={2}>2 người</option>
             <option value={3}>3 người</option>
@@ -74,16 +69,29 @@ export default function CreateRoomModal({
           </select>
         </label>
         <label>
-          Đấu với Bot
-          <select
-            value={botCount}
-            onChange={(event) => setBotCount(Number(event.target.value))}
-          >
-            <option value={0}>Không (Chỉ đấu với người)</option>
-            <option value={1}>1 Bot</option>
-            {maxPlayers >= 3 && <option value={2}>2 Bot</option>}
-            {maxPlayers >= 4 && <option value={3}>3 Bot</option>}
-          </select>
+          <span className="modal-label-inline">
+            <Lock size={13} /> Mật khẩu phòng (tùy chọn)
+          </span>
+          <div className="password-input-wrap">
+            <input
+              type={showPassword ? 'text' : 'password'}
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              placeholder="Để trống nếu phòng công khai"
+              maxLength={64}
+              autoComplete="new-password"
+            />
+            <button
+              type="button"
+              className="password-toggle-btn"
+              onClick={() => setShowPassword((prev) => !prev)}
+              aria-label={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
+              title={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
+            >
+              {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+            </button>
+          </div>
+          <small className="modal-field-hint">Để trống nếu phòng công khai</small>
         </label>
         <button type="submit" className="primary wide" disabled={loading}>
           {loading ? 'Đang tạo phòng...' : 'Tạo & vào phòng'}

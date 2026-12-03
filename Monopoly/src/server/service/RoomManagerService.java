@@ -118,6 +118,14 @@ public class RoomManagerService {
                     turnTimerService.startTurnTimer(newRoom.getId(), newRoom.getTurnId(), engine);
                 } else if (type == GameEngine.EngineEvent.Type.GAME_FINISHED) {
                     turnTimerService.cancelTurnTimer(newRoom.getId());
+                } else if (type == GameEngine.EngineEvent.Type.END_VOTE_STARTED) {
+                    GameEngine.EndVoteSnapshot voteSnap = engine.getEndVoteSnapshot();
+                    if (voteSnap != null && voteSnap.isActive()) {
+                        turnTimerService.startEndVoteTimer(newRoom.getId(), voteSnap.getVoteId(), engine);
+                    }
+                } else if (type == GameEngine.EngineEvent.Type.END_VOTE_PASSED
+                        || type == GameEngine.EngineEvent.Type.END_VOTE_FAILED) {
+                    turnTimerService.cancelEndVoteTimer(newRoom.getId());
                 }
             }
             BiConsumer<GameRoom, GameEngine.EngineEvent> listener = this.globalEngineEventListener;

@@ -766,6 +766,11 @@ public final class WebSocketStompBroker {
                         String effect = SimpleJson.getString(bodyMap, "effect");
                         yield wsController.handleGhostSelectCurse(roomId, userId, effect, engine);
                     }
+                    case "start-end-vote" -> wsController.handleStartEndVote(roomId, userId, engine);
+                    case "cast-end-vote" -> {
+                        boolean agree = Boolean.TRUE.equals(SimpleJson.getBoolean(bodyMap, "agree"));
+                        yield wsController.handleCastEndVote(roomId, userId, agree, engine);
+                    }
                     default -> new GameMessage(
                             "ERROR", userId, roomId, turnId,
                             "{\"error\":\"UNKNOWN_ACTION\",\"message\":\"Hành động STOMP không được hỗ trợ.\"}"

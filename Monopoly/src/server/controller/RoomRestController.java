@@ -5,9 +5,11 @@ import engine.GameEngine.ActionResult;
 import model.GameRoom;
 import model.Player;
 import model.PlayerStatus;
+import model.RoomSettings;
 import model.RoomStatus;
 import network.GameMessage;
 import server.gateway.SimpleJson;
+import server.security.PasswordEncoderUtil;
 import server.service.RoomManagerService;
 
 import java.util.List;
@@ -19,6 +21,7 @@ import java.util.UUID;
 public class RoomRestController {
     private static final int DEFAULT_INITIAL_MONEY = 1_500_000;
     private final RoomManagerService roomManagerService;
+    private final PasswordEncoderUtil passwordEncoder = new PasswordEncoderUtil();
 
     public RoomRestController(RoomManagerService roomManagerService) {
         if (roomManagerService == null) {
@@ -59,6 +62,13 @@ public class RoomRestController {
      * API 2 (Overload): Tạo phòng chơi mới với tên hiển thị của Host và số lượng Bot.
      */
     public GameMessage createRoom(String roomName, int maxPlayers, String hostUserId, String hostDisplayName, int botCount) {
+        return createRoom(roomName, maxPlayers, hostUserId, hostDisplayName, botCount, null);
+    }
+
+    /**
+     * API 2 (Overload): Tạo phòng chơi mới với tên hiển thị của Host, số lượng Bot và mật khẩu tùy chọn.
+     */
+    public GameMessage createRoom(String roomName, int maxPlayers, String hostUserId, String hostDisplayName, int botCount, String password) {
         if (hostUserId == null || hostUserId.isBlank()) {
             return errorMessage(null, null, 0, "UNAUTHORIZED", "Thiếu thông tin người tạo phòng.");
         }
@@ -77,6 +87,9 @@ public class RoomRestController {
 
         String roomId = "room-" + UUID.randomUUID().toString().substring(0, 8);
         GameRoom room = roomManagerService.createRoomWithHost(roomId, roomName.trim(), maxPlayers, hostUserId);
+        if (password != null && !password.isBlank()) {
+            room.setPasswordHash(passwordEncoder.encode(password));
+        }
 
         String displayName = (hostDisplayName == null || hostDisplayName.isBlank())
                 ? hostUserId
@@ -104,6 +117,13 @@ public class RoomRestController {
      * API 3: POST /api/v1/rooms/{roomId}/join - Tham gia vào phòng chơi.
      */
     public GameMessage joinRoom(String roomId, String userId, String userName) {
+        return joinRoom(roomId, userId, userName, null);
+    }
+
+    /**
+     * API 3 (Overload): Tham gia vào phòng chơi với mật khẩu tùy chọn.
+     */
+    public GameMessage joinRoom(String roomId, String userId, String userName, String password) {
         if (userId == null || userId.isBlank()) {
             return errorMessage(roomId, null, 0, "INVALID_USER", "userId không hợp lệ.");
         }
@@ -133,6 +153,12 @@ public class RoomRestController {
                         room.getTurnId(),
                         toRoomSummaryDtoJson(room)
                 );
+            }
+
+            if (room.hasPassword()) {
+                if (password == null || !passwordEncoder.matches(password, room.getPasswordHash())) {
+                    return errorMessage(roomId, userId, room.getTurnId(), "INVALID_ROOM_PASSWORD", "Mật khẩu phòng không chính xác.");
+                }
             }
 
             if (room.getStatus() != RoomStatus.WAITING) {
@@ -319,30 +345,93 @@ public class RoomRestController {
         }
     }
 
-    private String toRoomSummaryDtoJson(GameRoom room) {
-        String hostId = roomManagerService.getHostUserId(room.getId());
-        if (hostId == null && !room.getPlayers().isEmpty()) {
-            hostId = room.getPlayers().get(0).getId();
+    /**
+     * API 5b: POST /api/v1/rooms/{roomId}/settings - Cập nhật thiết lập phòng trong lúc chờ (Chỉ Host).
+     */
+    public GameMessage updateRoomSettings(String roomId, String hostUserId, int botCount, RoomSettings newSettings) {
+        if (hostUserId == null || hostUserId.isBlank()) {
+            return errorMessage(roomId, null, 0, "UNAUTHORIZED", "Thiếu thông tin người chơi.");
         }
-        String safeHostId = hostId == null ? "" : hostId;
-        String hostName = safeHostId;
-        for (Player player : room.getPlayers()) {
-            if (player.getId().equals(safeHostId)) {
-                hostName = player.getName();
-                break;
+        GameRoom room = roomManagerService.getRoom(roomId);
+        if (room == null) {
+            return errorMessage(roomId, hostUserId, 0, "ROOM_NOT_FOUND", "Không tìm thấy phòng chơi.");
+        }
+
+        synchronized (room) {
+            String actualHost = roomManagerService.getHostUserId(roomId);
+            if (actualHost == null && !room.getPlayers().isEmpty()) {
+                actualHost = room.getPlayers().get(0).getId();
+                roomManagerService.setHostUserId(roomId, actualHost);
             }
+            if (!hostUserId.equals(actualHost)) {
+                return errorMessage(roomId, hostUserId, room.getTurnId(),
+                        "FORBIDDEN_NOT_HOST", "Chỉ chủ phòng mới có quyền thay đổi thiết lập phòng.");
+            }
+            if (room.getStatus() != RoomStatus.WAITING) {
+                return errorMessage(roomId, hostUserId, room.getTurnId(),
+                        "ROOM_NOT_WAITING", "Chỉ có thể thay đổi thiết lập khi phòng đang ở trạng thái chờ.");
+            }
+            if (newSettings == null) {
+                return errorMessage(roomId, hostUserId, room.getTurnId(),
+                        "INVALID_SETTINGS", "Thiết lập phòng không hợp lệ.");
+            }
+
+            int humanCount = 0;
+            for (Player p : room.getPlayers()) {
+                if (!p.isBot()) {
+                    humanCount++;
+                }
+            }
+            int maxAllowedBots = Math.max(0, room.getMaxPlayers() - humanCount);
+            int clampedBotCount = Math.max(0, Math.min(maxAllowedBots, botCount));
+            room.replaceBots(clampedBotCount, roomId);
+            room.setSettings(newSettings);
+            roomManagerService.touchRoom(roomId);
+
+            return new GameMessage(
+                    "ROOM_SETTINGS_UPDATED",
+                    hostUserId,
+                    room.getId(),
+                    room.getTurnId(),
+                    toRoomSummaryDtoJson(room)
+            );
         }
-        return String.format(
-                "{\"roomId\":\"%s\",\"roomName\":\"%s\",\"status\":\"%s\",\"currentPlayers\":%d,\"maxPlayers\":%d,\"hostId\":\"%s\",\"hostName\":\"%s\",\"turnId\":%d}",
-                SimpleJson.escape(room.getId()),
-                SimpleJson.escape(room.getName()),
-                room.getStatus().name(),
-                room.getPlayers().size(),
-                room.getMaxPlayers(),
-                SimpleJson.escape(safeHostId),
-                SimpleJson.escape(hostName),
-                room.getTurnId()
-        );
+    }
+
+    private String toRoomSummaryDtoJson(GameRoom room) {
+        synchronized (room) {
+            String hostId = roomManagerService.getHostUserId(room.getId());
+            if (hostId == null && !room.getPlayers().isEmpty()) {
+                hostId = room.getPlayers().get(0).getId();
+            }
+            String safeHostId = hostId == null ? "" : hostId;
+            String hostName = safeHostId;
+            int botCount = 0;
+            for (Player player : room.getPlayers()) {
+                if (player.getId().equals(safeHostId)) {
+                    hostName = player.getName();
+                }
+                if (player.isBot()) {
+                    botCount++;
+                }
+            }
+            RoomSettings settings = room.getSettings();
+            boolean endlessMode = settings != null && settings.isEndlessMode();
+            return String.format(
+                    "{\"roomId\":\"%s\",\"roomName\":\"%s\",\"status\":\"%s\",\"currentPlayers\":%d,\"maxPlayers\":%d,\"botCount\":%d,\"hasPassword\":%b,\"endlessMode\":%b,\"hostId\":\"%s\",\"hostName\":\"%s\",\"turnId\":%d}",
+                    SimpleJson.escape(room.getId()),
+                    SimpleJson.escape(room.getName()),
+                    room.getStatus().name(),
+                    room.getPlayers().size(),
+                    room.getMaxPlayers(),
+                    botCount,
+                    room.hasPassword(),
+                    endlessMode,
+                    SimpleJson.escape(safeHostId),
+                    SimpleJson.escape(hostName),
+                    room.getTurnId()
+            );
+        }
     }
 
     private Player findPlayer(GameRoom room, String playerId) {

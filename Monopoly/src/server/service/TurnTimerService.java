@@ -28,6 +28,7 @@ public class TurnTimerService {
     private final ConcurrentHashMap<String, ScheduledFuture<?>> roomTimers;
     private final ConcurrentHashMap<String, Long> roomDeadlines;
     private final ConcurrentHashMap<String, Integer> activeGhostInterruptTurns;
+    private final ConcurrentHashMap<String, ScheduledFuture<?>> endVoteTimers;
     private final int turnTimeoutSeconds;
 
     public TurnTimerService(ScheduledExecutorService scheduler,
@@ -41,6 +42,7 @@ public class TurnTimerService {
         this.roomTimers = new ConcurrentHashMap<>();
         this.roomDeadlines = new ConcurrentHashMap<>();
         this.activeGhostInterruptTurns = new ConcurrentHashMap<>();
+        this.endVoteTimers = new ConcurrentHashMap<>();
         this.turnTimeoutSeconds = turnTimeoutSeconds;
     }
 
@@ -139,6 +141,34 @@ public class TurnTimerService {
 
         roomDeadlines.remove(roomId);
         cancelFutureOnly(roomId);
+        cancelEndVoteTimer(roomId);
+    }
+
+    public void startEndVoteTimer(String roomId, long voteId, GameEngine engine) {
+        if (roomId == null || engine == null || scheduler.isShutdown()) {
+            return;
+        }
+        cancelEndVoteTimer(roomId);
+        AtomicReference<ScheduledFuture<?>> reference = new AtomicReference<>();
+        ScheduledFuture<?> future = scheduler.schedule(() -> {
+            endVoteTimers.remove(roomId, reference.get());
+            try {
+                engine.resolveEndVoteTimeout(roomId, voteId);
+            } catch (Throwable ignored) {
+            }
+        }, GameEngine.END_VOTE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        reference.set(future);
+        endVoteTimers.put(roomId, future);
+    }
+
+    public void cancelEndVoteTimer(String roomId) {
+        if (roomId == null) {
+            return;
+        }
+        ScheduledFuture<?> future = endVoteTimers.remove(roomId);
+        if (future != null) {
+            future.cancel(false);
+        }
     }
 
     private void cancelFutureOnly(String roomId) {

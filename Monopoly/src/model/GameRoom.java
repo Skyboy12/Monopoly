@@ -2,7 +2,9 @@ package model;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Aggregate Root quản lý trạng thái và vòng đời của ván chơi.
@@ -14,15 +16,20 @@ import java.util.List;
  */
 public class GameRoom {
     public static final int BASE_JACKPOT_POOL = 100_000;
+    public static final int DEFAULT_INITIAL_MONEY = 1_500_000;
 
     private final String id;
     private final String name;
     private final int maxPlayers;
+    private String passwordHash;
+    private RoomSettings settings;
     private RoomStatus status;
     private final List<Player> players;
     private final Board board;
     private int currentTurnPlayerIndex;
     private int turnId;
+    private int completedRounds = 0;
+    private final Set<String> actedPlayerIdsThisRound = new LinkedHashSet<>();
     private Dice lastDice;
     private Integer forcedDiceValue;
     private int rentMultiplier = 1;
@@ -37,6 +44,8 @@ public class GameRoom {
         this.id = id;
         this.name = name;
         this.maxPlayers = maxPlayers;
+        this.passwordHash = null;
+        this.settings = new RoomSettings();
         this.status = RoomStatus.WAITING;
         this.players = new ArrayList<>();
         this.board = new Board();
@@ -56,6 +65,30 @@ public class GameRoom {
 
     public int getMaxPlayers() {
         return maxPlayers;
+    }
+
+    public synchronized String getPasswordHash() {
+        return passwordHash;
+    }
+
+    public synchronized void setPasswordHash(String passwordHash) {
+        this.passwordHash = (passwordHash == null || passwordHash.isBlank()) ? null : passwordHash;
+    }
+
+    public synchronized boolean hasPassword() {
+        return passwordHash != null && !passwordHash.isBlank();
+    }
+
+    public synchronized RoomSettings getSettings() {
+        return settings;
+    }
+
+    public synchronized void setSettings(RoomSettings settings) {
+        this.settings = (settings == null) ? new RoomSettings() : new RoomSettings(settings);
+    }
+
+    public synchronized int getCompletedRounds() {
+        return completedRounds;
     }
 
     public synchronized RoomStatus getStatus() {
@@ -139,6 +172,7 @@ public class GameRoom {
         this.players.clear();
         this.players.addAll(ordered);
         this.currentTurnPlayerIndex = 0;
+        this.actedPlayerIdsThisRound.clear();
     }
 
     public synchronized int getTurnId() {
@@ -176,6 +210,23 @@ public class GameRoom {
         return this.players.removeIf(p -> p.getId().equals(playerId));
     }
 
+    public synchronized boolean replaceBots(int desiredBotCount, String roomId) {
+        if (this.status != RoomStatus.WAITING) {
+            return false;
+        }
+        this.players.removeIf(Player::isBot);
+        int humanCount = this.players.size();
+        int maxBots = Math.max(0, this.maxPlayers - humanCount);
+        int clampedBotCount = Math.max(0, Math.min(maxBots, desiredBotCount));
+        String effectiveRoomId = (roomId != null && !roomId.isBlank()) ? roomId : this.id;
+        for (int i = 1; i <= clampedBotCount; i++) {
+            Player bot = new Player("bot-" + effectiveRoomId + "-" + i, "Bot #" + i, DEFAULT_INITIAL_MONEY);
+            bot.setBot(true);
+            this.players.add(bot);
+        }
+        return true;
+    }
+
     public synchronized Player getCurrentPlayer() {
         if (this.players.isEmpty()) {
             return null;
@@ -187,6 +238,27 @@ public class GameRoom {
     public synchronized void nextTurn() {
         if (this.players.isEmpty()) {
             return;
+        }
+
+        Player finishingPlayer = getCurrentPlayer();
+        if (finishingPlayer != null && finishingPlayer.getStatus() != PlayerStatus.BANKRUPT) {
+            this.actedPlayerIdsThisRound.add(finishingPlayer.getId());
+        }
+
+        boolean hasNonBankrupt = false;
+        boolean allNonBankruptActed = true;
+        for (Player p : this.players) {
+            if (p.getStatus() != PlayerStatus.BANKRUPT) {
+                hasNonBankrupt = true;
+                if (!this.actedPlayerIdsThisRound.contains(p.getId())) {
+                    allNonBankruptActed = false;
+                    break;
+                }
+            }
+        }
+        if (hasNonBankrupt && allNonBankruptActed) {
+            this.completedRounds++;
+            this.actedPlayerIdsThisRound.clear();
         }
 
         // Tăng turnId
