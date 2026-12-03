@@ -56,15 +56,17 @@ function positionToGrid(index) {
   return { row:1+(index-30), col:11 }
 }
 
-export default function Board({ players, onRoll, dice, rolled, onFinish, rolling }) {
+export default function Board({ players, tiles, onRoll, dice, rolled, onFinish, rolling }) {
+  const boardTiles = Array.isArray(tiles) && tiles.length ? tiles : tileData
   return (
     <div className="board-frame">
       <div className="board-surface">
         <div className="monopoly-grid">
-          {tileData.map((tile, index) => {
+          {boardTiles.map((tile, index) => {
             const position = positionToGrid(index)
             const playersHere = players.filter((player) => player.position === index)
             const corner = tile.type === 'corner'
+            const owner = players.find((player) => player.id === tile.ownerId)
             return (
               <div
                 className={`board-tile ${corner ? 'corner-tile' : ''}`}
@@ -72,7 +74,7 @@ export default function Board({ players, onRoll, dice, rolled, onFinish, rolling
                 key={`${tile.name}-${index}`}
               >
                 {tile.type === 'prop' && <div className={`tile-color tile-color-${position.row===11?'bottom':position.row===1?'top':position.col===1?'left':'right'}`} style={{ background:tile.color }} />}
-                {tile.owner !== null && tile.owner !== undefined && <span className="tile-owner" style={{ background:players[tile.owner]?.color }} />}
+                {owner && <span className="tile-owner" style={{ background:owner.color }} />}
                 <span className="tile-name">{tile.name}</span>
                 {tile.sub && <small className="tile-sub">{tile.sub}</small>}
                 {tile.price && <b className="tile-price">${tile.price}</b>}
@@ -92,7 +94,7 @@ export default function Board({ players, onRoll, dice, rolled, onFinish, rolling
             <div className="board-action">
               <button className="roll-main" onClick={onRoll} disabled={rolled}><Dices size={20}/>{rolled?'Đã gieo xúc xắc':'Gieo xúc xắc'}</button>
               <small>Nhấn hoặc bấm phím <kbd>Space</kbd> để tung</small>
-              <button className="finish-demo" onClick={onFinish}>Xem kết quả</button>
+              {onFinish && <button className="finish-demo" onClick={onFinish}>Xem kết quả</button>}
             </div>
           </div>
         </div>

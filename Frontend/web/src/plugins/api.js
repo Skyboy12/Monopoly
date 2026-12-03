@@ -36,4 +36,15 @@ export function getApiError(error, fallback = 'Không thể kết nối máy ch�
   return error?.response?.data?.message || fallback
 }
 
+export function parseGamePayload(data) {
+  if (!data) return {}
+  if (data.payload === undefined || data.payload === null) return data
+  if (typeof data.payload !== 'string') return data.payload
+  try {
+    return JSON.parse(data.payload)
+  } catch {
+    return {}
+  }
+}
+
 export default api
