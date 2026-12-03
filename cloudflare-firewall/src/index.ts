@@ -33,6 +33,33 @@ const MALICIOUS_UA_REGEX = /(sqlmap|nikto|nmap|masscan|zgrab|acunetix|gobuster|d
 const ALLOWED_METHODS = new Set(['GET', 'POST', 'OPTIONS']);
 const JWT_FORMAT_REGEX = /^Bearer\s+[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+$/;
 
+const EXPOSE_HEADERS = 'X-Monopoly-Origin, X-App-Error-Code, X-Edge-Protected-By';
+
+function jsonErrorResponse(
+  status: number,
+  error: string,
+  message: string,
+  extraHeaders: Record<string, string> = {}
+): Response {
+  return new Response(
+    JSON.stringify({
+      error,
+      message,
+    }),
+    {
+      status,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Expose-Headers': EXPOSE_HEADERS,
+        'Cache-Control': 'no-store',
+        'X-Edge-Protected-By': 'Cloudflare-Worker-Firewall',
+        ...extraHeaders,
+      },
+    }
+  );
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -46,26 +73,21 @@ export default {
 
     // 2. Lọc HTTP Method (Method Whitelisting)
     if (!ALLOWED_METHODS.has(method)) {
-      return new Response(JSON.stringify({ error: 'METHOD_NOT_ALLOWED', message: `Method ${method} is not allowed` }), {
-        status: 405,
-        headers: {
-          'Content-Type': 'application/json',
-          'Allow': 'GET, POST, OPTIONS',
-          'Access-Control-Allow-Origin': '*',
-        },
+      return jsonErrorResponse(405, 'METHOD_NOT_ALLOWED', `Method ${method} is not allowed`, {
+        Allow: 'GET, POST, OPTIONS',
       });
     }
 
     // 3. Quét phát hiện mã độc & đường dẫn rác (Scanner Drop)
     if (MALICIOUS_PATH_REGEX.test(path)) {
       console.warn(`[FIREWALL DROP] Blocked suspicious path: ${path} from IP: ${request.headers.get('CF-Connecting-IP')}`);
-      return new Response('Not Found', { status: 404 });
+      return jsonErrorResponse(404, 'NOT_FOUND', 'Not Found');
     }
 
     // 4. Kiểm tra User-Agent
     const userAgent = request.headers.get('User-Agent') || '';
     if (!userAgent || MALICIOUS_UA_REGEX.test(userAgent)) {
-      return new Response('Forbidden', { status: 403 });
+      return jsonErrorResponse(403, 'FORBIDDEN_USER_AGENT', 'Forbidden');
     }
 
     // 5. Kiểm tra tiền tố Path hợp lệ (Path Whitelisting)
@@ -74,25 +96,17 @@ export default {
     const isHealth = path === '/health';
 
     if (!isApi && !isWs && !isHealth && path !== '/') {
-      return new Response('Route not found', { status: 404 });
+      return jsonErrorResponse(404, 'ROUTE_NOT_FOUND', 'Route not found');
     }
 
     const originBase = env.ORIGIN_URL || 'http://localhost:8080';
 
     // Fail closed (500) if ORIGIN_SECRET_KEY is missing for non-local/prod origin
     if (!env.ORIGIN_SECRET_KEY && env.ALLOW_INSECURE_ORIGIN !== 'true' && !isLocalOrigin(originBase)) {
-      return new Response(
-        JSON.stringify({
-          error: 'MISCONFIGURED_ORIGIN_SECRET',
-          message: 'ORIGIN_SECRET_KEY is required when origin shielding is enabled',
-        }),
-        {
-          status: 500,
-          headers: {
-            'Content-Type': 'application/json',
-            'Access-Control-Allow-Origin': '*',
-          },
-        }
+      return jsonErrorResponse(
+        500,
+        'MISCONFIGURED_ORIGIN_SECRET',
+        'ORIGIN_SECRET_KEY is required when origin shielding is enabled'
       );
     }
 
@@ -135,26 +149,14 @@ export default {
     // 6. Kiểm tra giới hạn kích thước Payload (Content-Length <= 100 KB)
     const contentLength = parseInt(request.headers.get('Content-Length') || '0', 10);
     if (contentLength > 102400) {
-      return new Response(JSON.stringify({ error: 'PAYLOAD_TOO_LARGE', message: 'Kích thước dữ liệu vượt quá 100KB' }), {
-        status: 413,
-        headers: {
-          'Content-Type': 'application/json',
-          'Access-Control-Allow-Origin': '*',
-        },
-      });
+      return jsonErrorResponse(413, 'PAYLOAD_TOO_LARGE', 'Kích thước dữ liệu vượt quá 100KB');
     }
 
     // 7. Bắt buộc Content-Type application/json cho POST API
     if (isApi && method === 'POST') {
       const contentType = request.headers.get('Content-Type') || '';
       if (!contentType.toLowerCase().includes('application/json')) {
-        return new Response(JSON.stringify({ error: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type phải là application/json' }), {
-          status: 415,
-          headers: {
-            'Content-Type': 'application/json',
-            'Access-Control-Allow-Origin': '*',
-          },
-        });
+        return jsonErrorResponse(415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type phải là application/json');
       }
     }
 
@@ -173,13 +175,7 @@ export default {
     if (isProtectedApi) {
       const authHeader = request.headers.get('Authorization');
       if (!authHeader || !JWT_FORMAT_REGEX.test(authHeader)) {
-        return new Response(JSON.stringify({ error: 'UNAUTHORIZED', message: 'Token xác thực không hợp lệ hoặc bị thiếu' }), {
-          status: 401,
-          headers: {
-            'Content-Type': 'application/json',
-            'Access-Control-Allow-Origin': '*',
-          },
-        });
+        return jsonErrorResponse(401, 'UNAUTHORIZED', 'Token xác thực không hợp lệ hoặc bị thiếu');
       }
     }
 
@@ -187,7 +183,7 @@ export default {
     if (isWs) {
       const upgradeHeader = request.headers.get('Upgrade');
       if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
-        return new Response('Expected WebSocket upgrade', { status: 426 });
+        return jsonErrorResponse(426, 'UPGRADE_REQUIRED', 'Expected WebSocket upgrade');
       }
     }
 
@@ -225,8 +221,41 @@ export default {
         redirect: 'manual',
       });
 
+      const ct = (originResponse.headers.get('Content-Type') || '').toLowerCase();
+      const isMonopolyJson =
+        ct.includes('application/json') || originResponse.headers.get('X-Monopoly-Origin') === '1';
+
+      if (!originResponse.ok && !isMonopolyJson) {
+        const edgePayload = JSON.stringify({
+          error: 'CLOUDFLARE_EDGE_ERROR',
+          upstreamStatus: originResponse.status,
+          message: `Kết nối qua Cloudflare tạm thời gián đoạn (mã ${originResponse.status}). Vui lòng thử lại.`,
+        });
+        return new Response(
+          JSON.stringify({
+            type: 'ERROR',
+            senderId: null,
+            roomId: null,
+            turnId: 0,
+            payload: edgePayload,
+          }),
+          {
+            status: 502,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Access-Control-Allow-Origin': '*',
+              'Access-Control-Expose-Headers': EXPOSE_HEADERS,
+              'Cache-Control': 'no-store',
+              'X-Edge-Protected-By': 'Cloudflare-Worker-Firewall',
+            },
+          }
+        );
+      }
+
       const responseHeaders = new Headers(originResponse.headers);
       responseHeaders.set('Access-Control-Allow-Origin', '*');
+      responseHeaders.set('Access-Control-Expose-Headers', EXPOSE_HEADERS);
+      responseHeaders.set('Cache-Control', 'no-store');
       responseHeaders.set('X-Edge-Protected-By', 'Cloudflare-Worker-Firewall');
 
       return new Response(originResponse.body, {
@@ -236,13 +265,7 @@ export default {
       });
     } catch (err: any) {
       console.error(`[ORIGIN ERROR] Failed to connect to origin: ${err.message}`);
-      return new Response(JSON.stringify({ error: 'BAD_GATEWAY', message: 'Không thể kết nối đến máy chủ game origin' }), {
-        status: 502,
-        headers: {
-          'Content-Type': 'application/json',
-          'Access-Control-Allow-Origin': '*',
-        },
-      });
+      return jsonErrorResponse(502, 'BAD_GATEWAY', 'Không thể kết nối đến máy chủ game origin');
     }
   },
 };
@@ -253,7 +276,8 @@ function handleCorsPreflight(request: Request): Response {
     headers: {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept, X-Requested-With',
+      'Access-Control-Expose-Headers': EXPOSE_HEADERS,
       'Access-Control-Max-Age': '86400',
     },
   });

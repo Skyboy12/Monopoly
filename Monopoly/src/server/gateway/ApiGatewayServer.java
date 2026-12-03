@@ -1415,7 +1415,7 @@ public class ApiGatewayServer {
                         "ERROR", userId, roomId, 0,
                         "{\"error\":\"FORBIDDEN_NOT_IN_ROOM\",\"message\":\"Bạn không phải thành viên của phòng chơi này.\"}"
                 );
-                HttpResponseWriter.writeGameMessage(out, 403, err, keepAlive);
+                HttpResponseWriter.writeGameMessage(out, HttpResponseWriter.mapErrorStatus(err), err, keepAlive);
                 return;
             }
             GameMessage snapshot = wsController.buildSnapshotMessage(

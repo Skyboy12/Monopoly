@@ -554,7 +554,12 @@ export default function GameRoomPage() {
         navigate('/login', { replace: true })
         return
       }
-      if (error.response?.status === 404) {
+      const errData = parseGamePayload(error.response?.data)
+      const errCode = errData?.error || errData?.code || ''
+      if (
+        errCode === 'ROOM_NOT_FOUND' ||
+        (error.response?.status === 404 && error.response?.data?.type === 'ERROR')
+      ) {
         sessionStorage.removeItem('activeRoomId')
         showToast('Phòng chơi không tồn tại hoặc đã kết thúc.')
         navigate('/', { replace: true })

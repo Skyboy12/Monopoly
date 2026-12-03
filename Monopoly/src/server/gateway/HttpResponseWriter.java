@@ -13,7 +13,8 @@ import java.util.Map;
 public final class HttpResponseWriter {
     public static final String CORS_ALLOW_ORIGIN = "*";
     public static final String CORS_ALLOW_METHODS = "GET, POST, OPTIONS";
-    public static final String CORS_ALLOW_HEADERS = "Content-Type, Authorization, X-Requested-With, X-Origin-Verify";
+    public static final String CORS_ALLOW_HEADERS = "Content-Type, Authorization, Accept, X-Requested-With, X-Origin-Verify";
+    public static final String CORS_EXPOSE_HEADERS = "X-Monopoly-Origin, X-App-Error-Code";
 
     private HttpResponseWriter() {
     }
@@ -41,6 +42,8 @@ public final class HttpResponseWriter {
         appendCorsHeaders(sb);
         sb.append("Content-Type: application/json; charset=utf-8\r\n");
         sb.append("Content-Length: ").append(bodyBytes.length).append("\r\n");
+        sb.append("Cache-Control: no-store\r\n");
+        sb.append("X-Monopoly-Origin: 1\r\n");
         sb.append("Connection: ").append(keepAlive ? "keep-alive" : "close").append("\r\n");
         if (extraHeaders != null) {
             for (Map.Entry<String, String> entry : extraHeaders.entrySet()) {
@@ -62,7 +65,18 @@ public final class HttpResponseWriter {
     }
 
     public static void writeGameMessage(OutputStream out, int statusCode, GameMessage message, boolean keepAlive) throws IOException {
-        writeJson(out, statusCode, SimpleJson.toJson(message), keepAlive);
+        Map<String, String> extraHeaders = null;
+        if (message != null && "ERROR".equals(message.getType()) && message.getPayload() != null) {
+            try {
+                Map<String, Object> payload = SimpleJson.parseObject(message.getPayload());
+                String code = SimpleJson.getString(payload, "error");
+                if (code != null && !code.isBlank()) {
+                    extraHeaders = Map.of("X-App-Error-Code", code);
+                }
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        writeJson(out, statusCode, SimpleJson.toJson(message), keepAlive, extraHeaders);
     }
 
     public static void writeMethodNotAllowed(OutputStream out, boolean keepAlive) throws IOException {
@@ -113,20 +127,24 @@ public final class HttpResponseWriter {
                 || "SESSION_REVOKED".equals(code)) {
             return 401;
         }
-        if (code.startsWith("FORBIDDEN_") || "FORBIDDEN".equals(code)) {
+        if ("FORBIDDEN_ORIGIN".equals(code) || "FORBIDDEN".equals(code)) {
             return 403;
         }
         if (code.endsWith("_NOT_FOUND") || "NOT_FOUND".equals(code)) {
             return 404;
         }
+        if ("SESSION_CONFLICT".equals(code)) {
+            return 428;
+        }
         if ("USERNAME_TAKEN".equals(code)
                 || "ALREADY_IN_ROOM".equals(code)
                 || "ALREADY_IN_ANOTHER_ROOM".equals(code)
-                || "SESSION_CONFLICT".equals(code)
                 || "ROOM_FULL".equals(code)
                 || "ROOM_NOT_WAITING".equals(code)
-                || "CONFLICT".equals(code)) {
-            return 409;
+                || "CONFLICT".equals(code)
+                || "FORBIDDEN_NOT_HOST".equals(code)
+                || "FORBIDDEN_NOT_IN_ROOM".equals(code)) {
+            return 422;
         }
         if ("PAYLOAD_TOO_LARGE".equals(code)) {
             return 413;
@@ -144,6 +162,7 @@ public final class HttpResponseWriter {
         sb.append("Access-Control-Allow-Origin: ").append(CORS_ALLOW_ORIGIN).append("\r\n");
         sb.append("Access-Control-Allow-Methods: ").append(CORS_ALLOW_METHODS).append("\r\n");
         sb.append("Access-Control-Allow-Headers: ").append(CORS_ALLOW_HEADERS).append("\r\n");
+        sb.append("Access-Control-Expose-Headers: ").append(CORS_EXPOSE_HEADERS).append("\r\n");
         sb.append("Access-Control-Max-Age: 86400\r\n");
     }
 
@@ -161,7 +180,9 @@ public final class HttpResponseWriter {
             case 409 -> "Conflict";
             case 413 -> "Payload Too Large";
             case 415 -> "Unsupported Media Type";
+            case 422 -> "Unprocessable Entity";
             case 426 -> "Upgrade Required";
+            case 428 -> "Precondition Required";
             case 500 -> "Internal Server Error";
             default -> "OK";
         };

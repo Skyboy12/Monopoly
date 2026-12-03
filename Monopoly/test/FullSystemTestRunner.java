@@ -131,7 +131,7 @@ public class FullSystemTestRunner {
                 this::testRestSecurityHardening);
         runTest("Suite C", "Auth register/login/me lifecycle, UTF-8 Vietnamese, duplicate/weak/unauthorized",
                 this::testRestAuthLifecycle);
-        runTest("Suite C", "Room create/list/snapshot/join/non-host start 403/host start 200/leave",
+        runTest("Suite C", "Room create/list/snapshot/join/non-host start 422/host start 200/leave",
                 this::testRestRoomLifecycle);
 
         // Suite D — Real WebSocket (RFC 6455) + STOMP 1.2 Multiplayer & Anti-Cheat
@@ -209,9 +209,9 @@ public class FullSystemTestRunner {
                 this::testSuiteH_OpeningOrderRollAndTieBreaker);
         runTest("Suite H", "Chronological log order: DICE_ROLLED strictly before RENT_PAID, TAX_PAID, CARD_DRAWN & TILE_HAUNTED",
                 this::testSuiteH_ChronologicalLogOrdering);
-        runTest("Suite H", "1 Active Room Limit (409), PLAYING leave->ROOM_DETACHED, /rooms/active & /surrender->BANKRUPT",
+        runTest("Suite H", "1 Active Room Limit (422), PLAYING leave->ROOM_DETACHED, /rooms/active & /surrender->BANKRUPT",
                 this::testSuiteH_LeaveDetachActiveRoomAndSurrender);
-        runTest("Suite H", "Single-Session: 409 SESSION_CONFLICT, forceLogin revokes old token/WS, /auth/takeover & /auth/logout",
+        runTest("Suite H", "Single-Session: 428 SESSION_CONFLICT, forceLogin revokes old token/WS, /auth/takeover & /auth/logout",
                 this::testSuiteH_SingleSessionConflictTakeoverAndLogout);
         runTest("Suite H", "AFK 10 consecutive turns -> AFK_SURRENDER, bonus roll exemption & manual action resets AFK to 0",
                 this::testSuiteH_Afk10TurnsAndBonusRollExemption);
@@ -912,9 +912,9 @@ public class FullSystemTestRunner {
             HttpResponse reg2 = RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/auth/register", null, reg2Body);
             assertEquals(201, reg2.statusCode, "Register bob99 -> 201");
 
-            // Duplicate username -> 409
+            // Duplicate username -> 422
             HttpResponse dup = RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/auth/register", null, reg1Body);
-            assertEquals(409, dup.statusCode, "Duplicate username returns 409");
+            assertEquals(422, dup.statusCode, "Duplicate username returns 422");
             assertEquals("USERNAME_TAKEN", extractErrorCode(dup.body), "Error USERNAME_TAKEN");
 
             // Weak password -> 400
@@ -996,9 +996,9 @@ public class FullSystemTestRunner {
             Map<String, Object> joinSummary = MiniJson.parseObject((String) MiniJson.parseObject(joinRes.body).get("payload"));
             assertEquals(2L, ((Number) joinSummary.get("currentPlayers")).longValue(), "2 players after join");
 
-            // Non-host start rejected 403 FORBIDDEN_NOT_HOST
+            // Non-host start rejected 422 FORBIDDEN_NOT_HOST
             HttpResponse badStart = RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms/" + roomId + "/start", h2, "{}");
-            assertEquals(403, badStart.statusCode, "Non-host start -> 403");
+            assertEquals(422, badStart.statusCode, "Non-host start -> 422");
             assertEquals("FORBIDDEN_NOT_HOST", extractErrorCode(badStart.body), "Error FORBIDDEN_NOT_HOST");
 
             // Host start succeeds 200 GAME_STARTED
@@ -1006,10 +1006,10 @@ public class FullSystemTestRunner {
             assertEquals(200, okStart.statusCode, "Host start -> 200");
             assertEquals("GAME_STARTED", MiniJson.parseObject(okStart.body).get("type"), "Type GAME_STARTED");
 
-            // 1 Active Room Limit: creating a 2nd room while in active room -> 409 ALREADY_IN_ANOTHER_ROOM
+            // 1 Active Room Limit: creating a 2nd room while in active room -> 422 ALREADY_IN_ANOTHER_ROOM
             HttpResponse conflictCreate = RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms", h1,
                     "{\"roomName\":\"Blocked Room\",\"maxPlayers\":3}");
-            assertEquals(409, conflictCreate.statusCode, "Create room 2 while active -> 409");
+            assertEquals(422, conflictCreate.statusCode, "Create room 2 while active -> 422");
             assertEquals("ALREADY_IN_ANOTHER_ROOM", extractErrorCode(conflictCreate.body), "Error ALREADY_IN_ANOTHER_ROOM");
 
             // Leave room test on a second waiting room with fresh users
@@ -3363,7 +3363,7 @@ public class FullSystemTestRunner {
         engine.endTurn(room.getId(), g3.getId(), room.getTurnId(), "gh-g3-end-max");
 
         // g1 passes turn, g2 revisits tile 6 while still haunted (1 turn left) -> NO_UPGRADE rejected!
-        g1.setPosition(35);
+        g1.setPosition(15);
         engine.rollDice(room.getId(), g1.getId(), room.getTurnId(), "gh-g1-skip");
         // Verify passInterrupt works on g2 turn too
         g2.setPosition(3);
@@ -3696,9 +3696,9 @@ public class FullSystemTestRunner {
             Map<String, Object> mePayload = MiniJson.parseObject((String) MiniJson.parseObject(meRes.body).get("payload"));
             assertNotNull(mePayload.get("activeRoom"), "/auth/me includes activeRoom");
 
-            // 2. 1 Active Room Limit: joining room2 while in room1 -> 409 ALREADY_IN_ANOTHER_ROOM
+            // 2. 1 Active Room Limit: joining room2 while in room1 -> 422 ALREADY_IN_ANOTHER_ROOM
             HttpResponse joinConflict = RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms/" + room2 + "/join", h1, "{}");
-            assertEquals(409, joinConflict.statusCode, "Join another room while active -> 409");
+            assertEquals(422, joinConflict.statusCode, "Join another room while active -> 422");
             assertEquals("ALREADY_IN_ANOTHER_ROOM", extractErrorCode(joinConflict.body), "Error ALREADY_IN_ANOTHER_ROOM");
 
             // 3. POST /leave in PLAYING returns ROOM_DETACHED without surrendering
@@ -3711,7 +3711,7 @@ public class FullSystemTestRunner {
             Map<String, Object> stillActiveObj = (Map<String, Object>) MiniJson.parseObject(
                     (String) MiniJson.parseObject(stillActive.body).get("payload")).get("activeRoom");
             assertEquals(room1, stillActiveObj.get("roomId"), "Still attached to room1 after ROOM_DETACHED");
-            assertEquals(409, RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms/" + room2 + "/join", h1, "{}").statusCode,
+            assertEquals(422, RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/rooms/" + room2 + "/join", h1, "{}").statusCode,
                     "Still blocked from room2 after detach");
 
             // 4. POST /surrender sets BANKRUPT, finishes 2-player match, and clears activeRoom
@@ -3743,13 +3743,16 @@ public class FullSystemTestRunner {
             String tok1 = (String) p1.get("accessToken");
             assertNotNull(p1.get("sessionId"), "Login payload includes sessionId");
 
-            // 2. Second login without forceLogin -> 409 SESSION_CONFLICT (and tok1 remains valid)
+            // 2. Second login without forceLogin -> 428 SESSION_CONFLICT (and tok1 remains valid)
             HttpResponse conflict = RawHttpClient.request("127.0.0.1", port, "POST", "/api/v1/auth/login", null,
                     "{\"username\":\"sessUser\",\"password\":\"pass1234\"}");
-            assertEquals(409, conflict.statusCode, "Second login without forceLogin -> 409");
+            assertEquals(428, conflict.statusCode, "Second login without forceLogin -> 428");
             assertEquals("SESSION_CONFLICT", extractErrorCode(conflict.body), "Error is SESSION_CONFLICT");
+            assertEquals("1", conflict.headers.get("x-monopoly-origin"), "X-Monopoly-Origin header == 1");
+            assertTrue(conflict.headers.getOrDefault("cache-control", "").contains("no-store"), "Cache-Control contains no-store");
+            assertEquals("SESSION_CONFLICT", conflict.headers.get("x-app-error-code"), "X-App-Error-Code == SESSION_CONFLICT");
             assertEquals(200, RawHttpClient.request("127.0.0.1", port, "GET", "/api/v1/auth/me",
-                    Map.of("Authorization", "Bearer " + tok1), null).statusCode, "tok1 stays valid after 409");
+                    Map.of("Authorization", "Bearer " + tok1), null).statusCode, "tok1 stays valid after 428");
 
             // 3. Connect WS with tok1, then forceLogin -> old token gets 401 SESSION_REVOKED & old WS receives ERROR and closes
             try (StompWsClient ws1 = new StompWsClient("127.0.0.1", port, "/ws", null)) {

@@ -286,7 +286,6 @@ export default function HomePage() {
         navigate('/login', { replace: true })
         return
       }
-      const status = error.response?.status
       const errData = parseGamePayload(error.response?.data)
       const errCode = errData?.error || errData?.code || error.response?.data?.code || ''
       const errMsg = String(errData?.message || errData?.error || '')
@@ -300,7 +299,7 @@ export default function HomePage() {
         setLobbyError(errMsg || 'Bạn đang tham gia một phòng khác.')
         return
       }
-      if (status === 409 || canReenterDirectly(errCode, errMsg)) {
+      if (canReenterDirectly(errCode, errMsg)) {
         openGameRoom(cleanId)
         return
       }

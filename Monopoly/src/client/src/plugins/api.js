@@ -3,8 +3,15 @@ import axios from 'axios'
 const api = axios.create({
   baseURL: import.meta.env.VITE_API_BASE_URL || '',
   timeout: 10000,
-  headers: { 'Content-Type': 'application/json' },
+  headers: {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  },
 })
+
+function isHtmlResponse(data) {
+  return typeof data === 'string' && /<html|<!doctype/i.test(data)
+}
 
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem('accessToken')
@@ -21,12 +28,12 @@ api.interceptors.response.use(
     const requestUrl = String(error.config?.url || '')
     const isAuthEntry =
       /\/auth\/login\b/i.test(requestUrl) || /\/auth\/register\b/i.test(requestUrl)
+    const errData = parseGamePayload(error.response?.data)
+    const errCode = String(
+      errData?.error || errData?.code || error.response?.data?.error || '',
+    )
 
-    if (status === 401 && !isAuthEntry) {
-      const errData = parseGamePayload(error.response?.data)
-      const errCode = String(
-        errData?.error || errData?.code || error.response?.data?.error || '',
-      )
+    if (!isAuthEntry && !isHtmlResponse(error.response?.data) && (status === 401 || errCode === 'SESSION_REVOKED')) {
       const errMsg = String(errData?.message || '')
       const isRevoked =
         errCode === 'SESSION_REVOKED' || /SESSION_REVOKED/i.test(errMsg)
@@ -82,6 +89,9 @@ export function parseGamePayload(data) {
  */
 export function getApiError(error, fallback = 'Không thể kết nối máy chủ.') {
   const responseData = error?.response?.data
+  if (isHtmlResponse(responseData)) {
+    return 'Kết nối qua Cloudflare tạm thời gián đoạn. Vui lòng thử lại sau.'
+  }
   if (responseData) {
     const parsed = parseGamePayload(responseData)
     if (parsed && typeof parsed === 'object') {

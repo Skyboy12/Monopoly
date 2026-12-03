@@ -62,13 +62,11 @@ export default function LoginPage() {
       setConflictModal(false)
       navigate('/', { replace: true })
     } catch (error) {
-      const status = error.response?.status
       const errData = parseGamePayload(error.response?.data)
       if (
-        status === 409 &&
-        (errData?.error === 'SESSION_CONFLICT' ||
-          errData?.code === 'SESSION_CONFLICT' ||
-          errData?.requiresConfirmation)
+        errData?.error === 'SESSION_CONFLICT' ||
+        errData?.code === 'SESSION_CONFLICT' ||
+        errData?.requiresConfirmation === true
       ) {
         setConflictModal(true)
         return
