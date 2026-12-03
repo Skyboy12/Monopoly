@@ -1,5 +1,7 @@
 # Kế hoạch triển khai Hệ thống Vật phẩm và Sự kiện Đặc biệt (Party Mode)
 
+> **Lưu ý lưu trữ (Archive Notice)**: Đây là tài liệu thiết kế giai đoạn đầu (tham chiếu Spring Boot). Chi tiết triển khai thực tế trên **Pure-JDK `GameEngine`** (bao gồm `ItemTriggerPhase.PRE_ROLL_OR_DECISION`, `EarthquakeEvent` hạ Khách sạn xuống 3 nhà, `FortuneSwapItem` hoán đổi vị trí...) được mô tả đầy đủ trong [docs/features.md](../features.md) và [REPORT.MD](../../REPORT.MD).
+
 ## 1. Tổng quan & Triết lý thiết kế
 
 Tài liệu này xác định kiến trúc, mô hình hướng đối tượng (OOP) và lộ trình triển khai hai tính năng cốt lõi tạo nên trải nghiệm chơi đặc trưng của Webgame Cờ Tỷ Phú:

@@ -1,5 +1,7 @@
 # Tóm tắt kế hoạch Webgame Cờ Tỷ Phú
 
+> **Lưu ý lưu trữ (Archive Notice)**: Thư mục `docs/development-docs/` lưu giữ tài liệu phân tích & thiết kế giai đoạn khởi đầu (ban đầu dự kiến dùng Spring Boot 3 + PostgreSQL + Java 17). Kiến trúc triển khai cuối cùng của dự án đã chuyển sang **Java SE 21+ thuần (Pure JDK)**, tự cài đặt HTTP/1.1 + WebSocket STOMP 1.2 + JWT HS256 và **MySQL/MariaDB**. Vui lòng xem [README.md](../../README.md), [docs/features.md](../features.md) và [REPORT.MD](../../REPORT.MD) để biết tài liệu cập nhật chính xác với mã nguồn hiện tại.
+
 ## Mục tiêu
 
 Xây dựng webgame Cờ Tỷ Phú nhiều người chơi từ 2 đến 4 người theo mô hình client-server authoritative. Backend Java/Spring Boot là nguồn sự thật duy nhất về luật chơi, xúc xắc, tiền, tài sản và trạng thái ván. Frontend React/Vite chỉ gửi command và hiển thị snapshot hoặc event từ server.

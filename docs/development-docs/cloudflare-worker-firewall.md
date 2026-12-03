@@ -1,5 +1,7 @@
 # Kế hoạch thiết kế và triển khai Tường lửa Cloudflare Worker (Edge Firewall)
 
+> **Lưu ý lưu trữ (Archive Notice)**: Đây là tài liệu thiết kế giai đoạn đầu (tham chiếu Spring Boot 3 / PostgreSQL). Ở phiên bản triển khai cuối cùng, backend sử dụng **Java SE 21+ thuần (Pure JDK)** (`ApiGatewayServer` & `CloudflareOriginFilter`) cùng [cloudflare-firewall/src/index.ts](../../cloudflare-firewall/src/index.ts). Xem [README.md](../../README.md) và [REPORT.MD](../../REPORT.MD) để biết chi tiết cập nhật.
+
 ## 1. Tổng quan & Lý do thiết kế
 
 Khi triển khai Webgame Cờ Tỷ Phú từ máy cá nhân hoặc máy chủ LAN ra ngoài Internet (thông qua Port Forwarding hoặc Cloudflare Tunnel), máy chủ backend (Spring Boot 3 + PostgreSQL) sẽ phải đối mặt với lưu lượng truy cập công cộng.
