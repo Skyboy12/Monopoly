@@ -132,6 +132,7 @@ export function createGameSocket({
   }
 
   client.onWebSocketClose = (event) => {
+    if (!active) return
     if (event?.code === 4001 || /SESSION_REVOKED/i.test(String(event?.reason || ''))) {
       active = false
       client.deactivate()
@@ -141,13 +142,12 @@ export function createGameSocket({
       )
       return
     }
-    if (active) {
-      onStatusChange?.(hasConnectedOnce ? 'reconnecting' : 'connecting')
-      onDisconnect?.()
-    }
+    onStatusChange?.(hasConnectedOnce ? 'reconnecting' : 'connecting')
+    onDisconnect?.()
   }
 
   client.onStompError = (frame) => {
+    if (!active) return
     let msg = frame.headers?.message || 'Lỗi giao thức STOMP.'
     if (frame.body) {
       try {

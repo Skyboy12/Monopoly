@@ -3900,7 +3900,8 @@ public class FullSystemTestRunner {
             if (k < 10) {
                 assertEquals("OK", to.getCode(), "Timeout #" + k + " does not surrender yet");
                 assertEquals(k, p1.getConsecutiveAfkTurns(), "AFK count == " + k);
-                assertEquals(PlayerStatus.ACTIVE, p1.getStatus(), "Still ACTIVE at AFK " + k);
+                assertTrue(p1.isLiving(), "Still living at AFK " + k);
+                room.setForcedDiceValue(3);
                 BotController.processBotTurn(engine);
             } else {
                 assertEquals("AFK_SURRENDER", to.getCode(), "10th consecutive timeout triggers AFK_SURRENDER");

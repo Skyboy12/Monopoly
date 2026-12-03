@@ -61,70 +61,68 @@ public class TurnTimerService {
 
         GameRoom room = engine.getRoom();
 
-        synchronized (engine) {
-            synchronized (room) {
+        synchronized (room) {
 
-                // Kiểm tra phòng và turnId.
-                if (room.getStatus() != RoomStatus.PLAYING
-                        || room.getTurnId() != turnId) {
-                    return;
-                }
-                TurnPhase effectivePhase = engine.getEffectivePhase();
-                if (effectivePhase == TurnPhase.ORDER_ROLLING
-                        || effectivePhase == TurnPhase.AWAITING_GHOST_INTERRUPT) {
-                    return;
-                }
+            // Kiểm tra phòng và turnId.
+            if (room.getStatus() != RoomStatus.PLAYING
+                    || room.getTurnId() != turnId) {
+                return;
+            }
+            TurnPhase effectivePhase = engine.getEffectivePhase();
+            if (effectivePhase == TurnPhase.ORDER_ROLLING
+                    || effectivePhase == TurnPhase.AWAITING_GHOST_INTERRUPT) {
+                return;
+            }
 
-                Player player = room.getCurrentPlayer();
+            Player player = room.getCurrentPlayer();
 
-                if (player == null) {
-                    return;
-                }
+            if (player == null) {
+                return;
+            }
 
-                String playerId = player.getId();
+            String playerId = player.getId();
 
-                if (scheduler.isShutdown()) {
-                    return;
-                }
+            if (scheduler.isShutdown()) {
+                return;
+            }
 
-                // 1. Hủy timer cũ của phòng.
-                cancelTurnTimer(roomId);
+            // 1. Hủy timer cũ của phòng mà không xóa roomDeadlines để tránh nháy 0L.
+            cancelFutureOnly(roomId);
 
-                if (player.isBot()) {
-                    AtomicReference<ScheduledFuture<?>> reference = new AtomicReference<>();
-                    ScheduledFuture<?> future = scheduler.schedule(
-                            () -> handleDedicatedBotTurn(roomId, playerId, turnId, engine, reference),
-                            1,
-                            TimeUnit.SECONDS
-                    );
-                    reference.set(future);
-                    roomTimers.put(roomId, future);
-                    roomDeadlines.put(roomId, System.currentTimeMillis() + 1000L);
-                    return;
-                }
-
-                /*
-                 * 2. Lên lịch timeout.
-                 * Dùng AtomicReference để kiểm tra timer này
-                 * có còn là timer hiện tại của phòng không.
-                 */
-                AtomicReference<ScheduledFuture<?>> reference =
-                        new AtomicReference<>();
-
+            if (player.isBot()) {
+                AtomicReference<ScheduledFuture<?>> reference = new AtomicReference<>();
                 ScheduledFuture<?> future = scheduler.schedule(
-                        () -> handleTimeout(
-                                roomId, playerId, turnId, engine, reference
-                        ),
-                        turnTimeoutSeconds,
+                        () -> handleDedicatedBotTurn(roomId, playerId, turnId, engine, reference),
+                        1,
                         TimeUnit.SECONDS
                 );
-
                 reference.set(future);
-
-                // 3. Lưu timer và deadline vào map.
                 roomTimers.put(roomId, future);
-                roomDeadlines.put(roomId, System.currentTimeMillis() + turnTimeoutSeconds * 1000L);
+                roomDeadlines.put(roomId, System.currentTimeMillis() + 1000L);
+                return;
             }
+
+            /*
+             * 2. Lên lịch timeout.
+             * Dùng AtomicReference để kiểm tra timer này
+             * có còn là timer hiện tại của phòng không.
+             */
+            AtomicReference<ScheduledFuture<?>> reference =
+                    new AtomicReference<>();
+
+            ScheduledFuture<?> future = scheduler.schedule(
+                    () -> handleTimeout(
+                            roomId, playerId, turnId, engine, reference
+                    ),
+                    turnTimeoutSeconds,
+                    TimeUnit.SECONDS
+            );
+
+            reference.set(future);
+
+            // 3. Lưu timer và deadline vào map.
+            roomTimers.put(roomId, future);
+            roomDeadlines.put(roomId, System.currentTimeMillis() + turnTimeoutSeconds * 1000L);
         }
     }
 
@@ -140,12 +138,16 @@ public class TurnTimerService {
         }
 
         roomDeadlines.remove(roomId);
-        activeGhostInterruptTurns.remove(roomId);
-        // Lấy timer khỏi map.
-        ScheduledFuture<?> future = roomTimers.remove(roomId);
+        cancelFutureOnly(roomId);
+    }
 
+    private void cancelFutureOnly(String roomId) {
+        if (roomId == null) {
+            return;
+        }
+        activeGhostInterruptTurns.remove(roomId);
+        ScheduledFuture<?> future = roomTimers.remove(roomId);
         if (future != null) {
-            // Hủy timer cũ.
             future.cancel(true);
         }
     }
@@ -164,35 +166,33 @@ public class TurnTimerService {
 
         int round;
         List<String> botIds = new ArrayList<>();
-        synchronized (engine) {
-            synchronized (room) {
-                if (room.getStatus() != RoomStatus.PLAYING
-                        || engine.getCurrentPhase() != TurnPhase.ORDER_ROLLING) {
-                    return;
-                }
-                round = engine.getOrderRollRound();
-                List<String> activeIds = engine.getActiveOrderRollPlayerIds();
-                for (String pid : activeIds) {
-                    for (Player p : room.getPlayers()) {
-                        if (pid.equals(p.getId()) && p.isBot()) {
-                            botIds.add(pid);
-                            break;
-                        }
+        synchronized (room) {
+            if (room.getStatus() != RoomStatus.PLAYING
+                    || engine.getCurrentPhase() != TurnPhase.ORDER_ROLLING) {
+                return;
+            }
+            round = engine.getOrderRollRound();
+            List<String> activeIds = engine.getActiveOrderRollPlayerIds();
+            for (String pid : activeIds) {
+                for (Player p : room.getPlayers()) {
+                    if (pid.equals(p.getId()) && p.isBot()) {
+                        botIds.add(pid);
+                        break;
                     }
                 }
-
-                cancelTurnTimer(roomId);
-
-                AtomicReference<ScheduledFuture<?>> reference = new AtomicReference<>();
-                ScheduledFuture<?> future = scheduler.schedule(
-                        () -> handleOrderRollTimeout(roomId, round, engine, reference),
-                        GameEngine.ORDER_ROLL_TIMEOUT_SECONDS,
-                        TimeUnit.SECONDS
-                );
-                reference.set(future);
-                roomTimers.put(roomId, future);
-                roomDeadlines.put(roomId, System.currentTimeMillis() + GameEngine.ORDER_ROLL_TIMEOUT_SECONDS * 1000L);
             }
+
+            cancelFutureOnly(roomId);
+
+            AtomicReference<ScheduledFuture<?>> reference = new AtomicReference<>();
+            ScheduledFuture<?> future = scheduler.schedule(
+                    () -> handleOrderRollTimeout(roomId, round, engine, reference),
+                    GameEngine.ORDER_ROLL_TIMEOUT_SECONDS,
+                    TimeUnit.SECONDS
+            );
+            reference.set(future);
+            roomTimers.put(roomId, future);
+            roomDeadlines.put(roomId, System.currentTimeMillis() + GameEngine.ORDER_ROLL_TIMEOUT_SECONDS * 1000L);
         }
 
         if (!botIds.isEmpty() && !scheduler.isShutdown()) {
@@ -223,27 +223,25 @@ public class TurnTimerService {
             return;
         }
 
-        synchronized (engine) {
-            synchronized (room) {
-                if (room.getStatus() != RoomStatus.PLAYING
-                        || room.getTurnId() != turnId
-                        || engine.getEffectivePhase() != TurnPhase.AWAITING_GHOST_INTERRUPT) {
-                    return;
-                }
-
-                cancelTurnTimer(roomId);
-
-                AtomicReference<ScheduledFuture<?>> reference = new AtomicReference<>();
-                ScheduledFuture<?> future = scheduler.schedule(
-                        () -> handleGhostInterruptTimeout(roomId, turnId, engine, reference),
-                        GameEngine.GHOST_INTERRUPT_TIMEOUT_SECONDS,
-                        TimeUnit.SECONDS
-                );
-                reference.set(future);
-                roomTimers.put(roomId, future);
-                roomDeadlines.put(roomId, System.currentTimeMillis() + GameEngine.GHOST_INTERRUPT_TIMEOUT_SECONDS * 1000L);
-                activeGhostInterruptTurns.put(roomId, turnId);
+        synchronized (room) {
+            if (room.getStatus() != RoomStatus.PLAYING
+                    || room.getTurnId() != turnId
+                    || engine.getEffectivePhase() != TurnPhase.AWAITING_GHOST_INTERRUPT) {
+                return;
             }
+
+            cancelFutureOnly(roomId);
+
+            AtomicReference<ScheduledFuture<?>> reference = new AtomicReference<>();
+            ScheduledFuture<?> future = scheduler.schedule(
+                    () -> handleGhostInterruptTimeout(roomId, turnId, engine, reference),
+                    GameEngine.GHOST_INTERRUPT_TIMEOUT_SECONDS,
+                    TimeUnit.SECONDS
+            );
+            reference.set(future);
+            roomTimers.put(roomId, future);
+            roomDeadlines.put(roomId, System.currentTimeMillis() + GameEngine.GHOST_INTERRUPT_TIMEOUT_SECONDS * 1000L);
+            activeGhostInterruptTurns.put(roomId, turnId);
         }
 
         if (!scheduler.isShutdown()) {
@@ -291,20 +289,18 @@ public class TurnTimerService {
             GameEngine engine,
             AtomicReference<ScheduledFuture<?>> reference) {
         GameRoom room = engine.getRoom();
-        synchronized (engine) {
-            synchronized (room) {
-                ScheduledFuture<?> future = reference.get();
-                if (roomTimers.get(roomId) != future) {
-                    return;
-                }
-                if (roomTimers.remove(roomId, future)) {
-                    roomDeadlines.remove(roomId);
-                }
-                if (room.getStatus() != RoomStatus.PLAYING
-                        || engine.getCurrentPhase() != TurnPhase.ORDER_ROLLING
-                        || engine.getOrderRollRound() != round) {
-                    return;
-                }
+        synchronized (room) {
+            ScheduledFuture<?> future = reference.get();
+            if (roomTimers.get(roomId) != future) {
+                return;
+            }
+            if (roomTimers.remove(roomId, future)) {
+                roomDeadlines.remove(roomId);
+            }
+            if (room.getStatus() != RoomStatus.PLAYING
+                    || engine.getCurrentPhase() != TurnPhase.ORDER_ROLLING
+                    || engine.getOrderRollRound() != round) {
+                return;
             }
         }
         try {
@@ -319,21 +315,19 @@ public class TurnTimerService {
             GameEngine engine,
             AtomicReference<ScheduledFuture<?>> reference) {
         GameRoom room = engine.getRoom();
-        synchronized (engine) {
-            synchronized (room) {
-                ScheduledFuture<?> future = reference.get();
-                if (roomTimers.get(roomId) != future) {
-                    return;
-                }
-                if (roomTimers.remove(roomId, future)) {
-                    roomDeadlines.remove(roomId);
-                }
-                activeGhostInterruptTurns.remove(roomId, turnId);
-                if (room.getStatus() != RoomStatus.PLAYING
-                        || room.getTurnId() != turnId
-                        || engine.getEffectivePhase() != TurnPhase.AWAITING_GHOST_INTERRUPT) {
-                    return;
-                }
+        synchronized (room) {
+            ScheduledFuture<?> future = reference.get();
+            if (roomTimers.get(roomId) != future) {
+                return;
+            }
+            if (roomTimers.remove(roomId, future)) {
+                roomDeadlines.remove(roomId);
+            }
+            activeGhostInterruptTurns.remove(roomId, turnId);
+            if (room.getStatus() != RoomStatus.PLAYING
+                    || room.getTurnId() != turnId
+                    || engine.getEffectivePhase() != TurnPhase.AWAITING_GHOST_INTERRUPT) {
+                return;
             }
         }
         try {
@@ -485,7 +479,7 @@ public class TurnTimerService {
                 if (phaseAfter != TurnPhase.AWAITING_GHOST_INTERRUPT
                         && phaseAfter != TurnPhase.ORDER_ROLLING) {
                     engine.ensureBotTurnResolved(roomId, turnId);
-                    if (room.getStatus() == RoomStatus.PLAYING) {
+                    if (room.getStatus() == RoomStatus.PLAYING && roomTimers.get(roomId) == null) {
                         startTurnTimer(
                                 roomId,
                                 room.getTurnId(),
@@ -532,7 +526,7 @@ public class TurnTimerService {
             if (phaseAfter != TurnPhase.AWAITING_GHOST_INTERRUPT
                     && phaseAfter != TurnPhase.ORDER_ROLLING) {
                 engine.ensureBotTurnResolved(roomId, turnId);
-                if (room.getStatus() == RoomStatus.PLAYING) {
+                if (room.getStatus() == RoomStatus.PLAYING && roomTimers.get(roomId) == null) {
                     startTurnTimer(roomId, room.getTurnId(), engine);
                 }
             }

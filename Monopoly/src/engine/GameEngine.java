@@ -829,6 +829,8 @@ public class GameEngine {
         emit(EngineEvent.Type.DICE_ROLLED, ghost, turnId, diceData);
 
         String nemesisId = ghost.getNemesisId();
+        Player nemesis = findPlayerById(nemesisId);
+        boolean nemesisAlive = nemesis != null && nemesis.isLiving();
         PropertyTile.HauntEffect effect = ghost.getGhostCursePreference();
         for (int step = 1; step <= total; step++) {
             int tileIdx = (fromPosition + step) % 40;
@@ -837,8 +839,7 @@ public class GameEngine {
                 PropertyTile prop = (PropertyTile) t;
                 Player owner = prop.getOwner();
                 if (owner != null && owner != ghost && owner.isLiving()) {
-                    boolean matchesTarget = (nemesisId == null || nemesisId.isBlank())
-                            || nemesisId.equals(owner.getId());
+                    boolean matchesTarget = !nemesisAlive || nemesisId.equals(owner.getId());
                     if (matchesTarget) {
                         prop.haunt(ghost.getId(), effect, 2);
                         owner.setLastHauntedByGhostId(ghost.getId());
@@ -2150,6 +2151,7 @@ public class GameEngine {
 
             boolean isCurrent = room.getCurrentPlayer() == target;
             target.declareBankruptcy(null);
+            clearAllHauntsByGhost(target.getId());
 
             emit(
                     EngineEvent.Type.PLAYER_SURRENDERED,
@@ -2158,8 +2160,31 @@ public class GameEngine {
                     Collections.emptyMap()
             );
 
-            if (!checkGameFinished() && isCurrent) {
-                advanceTurn(target, turnId);
+            if (!checkGameFinished()) {
+                String targetId = target.getId();
+                if (currentPhase == TurnPhase.ORDER_ROLLING) {
+                    activeOrderRollPlayerIds.remove(targetId);
+                    orderRollRecords.remove(targetId);
+                    orderRollBuckets.forEach(bucket -> bucket.remove(targetId));
+                    orderRollBuckets.removeIf(List::isEmpty);
+                    if (allActiveOrderRollersSubmitted()) {
+                        finalizeOrderRollRound();
+                    }
+                } else if (getActionPhase() == TurnPhase.AWAITING_GHOST_INTERRUPT && pendingGhostInterrupt != null) {
+                    if (targetId.equals(pendingGhostInterrupt.rollerId)) {
+                        pendingGhostInterrupt = null;
+                        advanceTurn(target, turnId);
+                    } else if (pendingGhostInterrupt.eligibleGhostIds.remove(targetId)) {
+                        pendingGhostInterrupt.passedGhostIds.remove(targetId);
+                        if (pendingGhostInterrupt.passedGhostIds.containsAll(pendingGhostInterrupt.eligibleGhostIds)) {
+                            PendingGhostInterrupt pending = pendingGhostInterrupt;
+                            pendingGhostInterrupt = null;
+                            completeLivingPlayerRoll(pending, "ROLL_DICE", pending.actionId);
+                        }
+                    }
+                } else if (isCurrent) {
+                    advanceTurn(target, turnId);
+                }
             }
 
             return save(result(true, "SURRENDER", actionId,
