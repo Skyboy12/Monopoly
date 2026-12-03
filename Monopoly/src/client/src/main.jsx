@@ -9,6 +9,7 @@ import RegisterPage from './pages/RegisterPage'
 import HomePage from './pages/HomePage'
 import GameRoomPage from './pages/GameRoomPage'
 import FinishPage from './pages/FinishPage'
+import ReplayPage from './pages/ReplayPage'
 
 const router = createBrowserRouter([
   { path: '/', element: <HomePage /> },
@@ -16,6 +17,7 @@ const router = createBrowserRouter([
   { path: '/register', element: <RegisterPage /> },
   { path: '/game', element: <GameRoomPage /> },
   { path: '/finish', element: <FinishPage /> },
+  { path: '/replay', element: <ReplayPage /> },
 ])
 
 createRoot(document.getElementById('root')).render(

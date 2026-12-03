@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
-import { Crown, Building2, Coins, LogOut, Trophy, Download } from 'lucide-react'
+import { Crown, Building2, Coins, LogOut, Trophy, Download, Play } from 'lucide-react'
 import Logo from '../../components/Logo'
 import SessionGuardModal from '../../components/SessionGuardModal'
 import { PLAYER_COLORS } from '../../data/gameData'
@@ -285,6 +285,16 @@ export default function FinishPage() {
           >
             <Download size={17} />
             Xuất tệp log ván đấu (.txt)
+          </button>
+          <button
+            type="button"
+            className="secondary finish-secondary"
+            onClick={() =>
+              navigate(`/replay?roomId=${encodeURIComponent(state.roomId || roomIdFromUrl)}`)
+            }
+          >
+            <Play size={17} />
+            Xem lại ván đấu
           </button>
           <button
             type="button"

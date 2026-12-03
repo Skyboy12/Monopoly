@@ -16,6 +16,7 @@ import {
   FileText,
   Eye,
   EyeOff,
+  Play,
 } from 'lucide-react'
 import Topbar from '../../components/Topbar'
 import Logo from '../../components/Logo'
@@ -470,6 +471,14 @@ export default function HomePage() {
                   {openRooms.length} phòng đang mở
                 </span>
               </div>
+              <button
+                type="button"
+                className="refresh-button"
+                onClick={() => navigate('/replay')}
+              >
+                <Play size={14} />
+                Replay Log
+              </button>
               <button
                 type="button"
                 className="refresh-button"
