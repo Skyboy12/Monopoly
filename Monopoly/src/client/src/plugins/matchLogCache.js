@@ -1,9 +1,11 @@
 const CACHE_NAME = 'monopoly-match-logs-v1'
 const INDEX_KEY = 'monopoly_match_log_index_v1'
 const FALLBACK_CONTENT_PREFIX = 'monopoly_match_log_txt_v1:'
+const FALLBACK_RAW_PREFIX = 'monopoly_match_log_raw_v1:'
 const TTL_MS = 30 * 60 * 1000 // 30 minutes
 const MAX_ENTRIES = 3
 const CLEANUP_INTERVAL_MS = 60 * 1000 // 60 seconds
+const inMemoryRawByRoom = new Map()
 
 function hasWindow() {
   return typeof window !== 'undefined'
@@ -15,6 +17,10 @@ function hasCacheApi() {
 
 function getCacheKey(roomId) {
   return `/__monopoly_match_logs__/${encodeURIComponent(String(roomId || 'unknown'))}.txt`
+}
+
+function getRawCacheKey(roomId) {
+  return `/__monopoly_match_logs__/${encodeURIComponent(String(roomId || 'unknown'))}.json`
 }
 
 function readIndexRaw() {
@@ -40,8 +46,10 @@ function writeIndexRaw(entries) {
 
 async function deleteBlobForRoom(roomId) {
   if (!hasWindow() || !roomId) return
+  inMemoryRawByRoom.delete(roomId)
   try {
     window.localStorage.removeItem(`${FALLBACK_CONTENT_PREFIX}${roomId}`)
+    window.localStorage.removeItem(`${FALLBACK_RAW_PREFIX}${roomId}`)
   } catch {
     // Ignore
   }
@@ -49,9 +57,92 @@ async function deleteBlobForRoom(roomId) {
     try {
       const cache = await window.caches.open(CACHE_NAME)
       await cache.delete(getCacheKey(roomId))
+      await cache.delete(getRawCacheKey(roomId))
     } catch {
       // Ignore Cache API errors
     }
+  }
+}
+
+async function readRawEntries(roomId) {
+  if (!hasWindow() || !roomId) return { serverEntries: [], localEntries: [] }
+  if (inMemoryRawByRoom.has(roomId)) {
+    return inMemoryRawByRoom.get(roomId)
+  }
+  if (hasCacheApi()) {
+    try {
+      const cache = await window.caches.open(CACHE_NAME)
+      const match = await cache.match(getRawCacheKey(roomId))
+      if (match) {
+        const parsed = await match.json()
+        if (parsed && typeof parsed === 'object') {
+          const normalized = {
+            serverEntries: Array.isArray(parsed.serverEntries) ? parsed.serverEntries : [],
+            localEntries: Array.isArray(parsed.localEntries) ? parsed.localEntries : [],
+          }
+          inMemoryRawByRoom.set(roomId, normalized)
+          return normalized
+        }
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+  try {
+    const raw = window.localStorage.getItem(`${FALLBACK_RAW_PREFIX}${roomId}`)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      const normalized = {
+        serverEntries: Array.isArray(parsed?.serverEntries) ? parsed.serverEntries : [],
+        localEntries: Array.isArray(parsed?.localEntries) ? parsed.localEntries : [],
+      }
+      inMemoryRawByRoom.set(roomId, normalized)
+      return normalized
+    }
+  } catch {
+    // Ignore
+  }
+  return { serverEntries: [], localEntries: [] }
+}
+
+function mergeRawEntries(existingRaw, incomingServer = [], incomingLocal = []) {
+  const srvById = new Map()
+  ;(existingRaw?.serverEntries || []).forEach((e) => {
+    if (e && e.id != null && e.message) {
+      srvById.set(Number(e.id), {
+        id: Number(e.id),
+        ts: Number(e.ts || 0),
+        message: String(e.message),
+      })
+    }
+  })
+  ;(Array.isArray(incomingServer) ? incomingServer : []).forEach((e) => {
+    if (e && e.id != null && e.message) {
+      srvById.set(Number(e.id), {
+        id: Number(e.id),
+        ts: Number(e.ts || 0),
+        message: String(e.message),
+      })
+    }
+  })
+
+  const locByKey = new Map()
+  const addLoc = (e) => {
+    if (!e || !e.message) return
+    const k = e.key ? String(e.key) : `${Number(e.ts || 0)}|${String(e.message)}`
+    locByKey.set(k, {
+      key: k,
+      ts: Number(e.ts || 0),
+      message: String(e.message),
+      isLocal: true,
+    })
+  }
+  ;(existingRaw?.localEntries || []).forEach(addLoc)
+  ;(Array.isArray(incomingLocal) ? incomingLocal : []).forEach(addLoc)
+
+  return {
+    serverEntries: Array.from(srvById.values()).sort((a, b) => a.id - b.id),
+    localEntries: Array.from(locByKey.values()).sort((a, b) => a.ts - b.ts),
   }
 }
 
@@ -135,7 +226,6 @@ export function formatMatchLogText(data = {}) {
     : data.status === 'PLAYING'
       ? 'Đang chơi'
       : 'Đang chờ'
-  const modeLabel = data.endlessMode ? 'Vô tận (Endless)' : 'Tiêu chuẩn'
   const turnId = Number(data.turnId ?? 0)
   const completedRounds = Number(data.completedRounds ?? 0)
   const players = Array.isArray(data.players) ? data.players : []
@@ -145,7 +235,6 @@ export function formatMatchLogText(data = {}) {
     '=== NHẬT KÝ VÁN ĐẤU MONOPOLY PARTY ===',
     `Phòng: ${roomName} (${roomId})`,
     `Trạng thái: ${statusLabel}`,
-    `Chế độ: ${modeLabel}`,
     `Lượt hiện tại: ${turnId} | Vòng hoàn chỉnh: ${completedRounds}`,
   ]
 
@@ -181,13 +270,24 @@ export function formatMatchLogText(data = {}) {
 
 export async function saveMatchLog(data = {}) {
   if (!hasWindow() || !data.roomId) return null
+  const roomIdStr = String(data.roomId)
   const now = Date.now()
   const existing = cleanupMatchLogs(now)
-  const prevEntry = existing.find((e) => e.roomId === data.roomId)
+  const prevEntry = existing.find((e) => e.roomId === roomIdStr)
 
-  const txt = formatMatchLogText({ ...data, updatedAt: now })
+  const existingRaw = await readRawEntries(roomIdStr)
+  const mergedRaw = mergeRawEntries(existingRaw, data.serverTimeline, data.localNotices)
+  inMemoryRawByRoom.set(roomIdStr, mergedRaw)
+
+  const txt = formatMatchLogText({
+    ...data,
+    roomId: roomIdStr,
+    serverTimeline: mergedRaw.serverEntries,
+    localNotices: mergedRaw.localEntries,
+    updatedAt: now,
+  })
   const metaEntry = {
-    roomId: String(data.roomId),
+    roomId: roomIdStr,
     roomName: data.roomName || prevEntry?.roomName || 'Monopoly Party',
     status: data.finished ? 'FINISHED' : data.status || prevEntry?.status || 'PLAYING',
     finished: Boolean(data.finished || prevEntry?.finished),
@@ -196,9 +296,7 @@ export async function saveMatchLog(data = {}) {
     endlessMode: Boolean(data.endlessMode ?? prevEntry?.endlessMode),
     winnerName: data.winnerName || prevEntry?.winnerName || '',
     winReasonLabel: data.winReasonLabel || prevEntry?.winReasonLabel || '',
-    entryCount:
-      (Array.isArray(data.serverTimeline) ? data.serverTimeline.length : 0) +
-      (Array.isArray(data.localNotices) ? data.localNotices.length : 0),
+    entryCount: mergedRaw.serverEntries.length + mergedRaw.localEntries.length,
     createdAt: prevEntry?.createdAt || now,
     updatedAt: now,
   }
@@ -219,7 +317,11 @@ export async function saveMatchLog(data = {}) {
       const response = new Response(txt, {
         headers: { 'Content-Type': 'text/plain; charset=utf-8' },
       })
+      const rawResponse = new Response(JSON.stringify(mergedRaw), {
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      })
       await cache.put(getCacheKey(metaEntry.roomId), response)
+      await cache.put(getRawCacheKey(metaEntry.roomId), rawResponse)
       storedInCache = true
     } catch {
       storedInCache = false
@@ -229,6 +331,7 @@ export async function saveMatchLog(data = {}) {
   if (!storedInCache) {
     try {
       window.localStorage.setItem(`${FALLBACK_CONTENT_PREFIX}${metaEntry.roomId}`, txt)
+      window.localStorage.setItem(`${FALLBACK_RAW_PREFIX}${metaEntry.roomId}`, JSON.stringify(mergedRaw))
     } catch {
       // Ignore storage quota errors
     }

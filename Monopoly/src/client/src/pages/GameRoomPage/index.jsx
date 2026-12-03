@@ -247,16 +247,13 @@ export default function GameRoomPage() {
   const hasConnectedOnceRef = useRef(false)
   const clockSkewRef = useRef(0)
   const localNoticeSeqRef = useRef(0)
-  const serverTimelineRef = useRef([])
-  const localNoticesRef = useRef([])
+  const fullServerTimelineRef = useRef(new Map())
+  const fullLocalNoticesRef = useRef([])
 
   useEffect(() => {
-    serverTimelineRef.current = serverTimeline
-  }, [serverTimeline])
-
-  useEffect(() => {
-    localNoticesRef.current = localNotices
-  }, [localNotices])
+    fullServerTimelineRef.current.clear()
+    fullLocalNoticesRef.current = []
+  }, [resolvedRoomId])
 
   const tabGuard = useSingleTabGuard({
     userId: playerId || currentUser.username || '',
@@ -353,11 +350,23 @@ export default function GameRoomPage() {
     const ts = Date.now() - clockSkewRef.current
     localNoticeSeqRef.current += 1
     const key = `local-${ts}-${localNoticeSeqRef.current}`
-    setLocalNotices((prev) => [{ key, ts, message: text, isLocal: true }, ...prev].slice(0, 20))
+    const noticeObj = { key, ts, message: text, isLocal: true }
+    fullLocalNoticesRef.current.push(noticeObj)
+    setLocalNotices((prev) => [noticeObj, ...prev].slice(0, 20))
   }, [])
 
   const mergeServerTimeline = useCallback((entries) => {
     if (!Array.isArray(entries) || entries.length === 0) return
+    entries.forEach((item) => {
+      if (item && item.id != null && item.message) {
+        const id = Number(item.id)
+        fullServerTimelineRef.current.set(id, {
+          id,
+          ts: Number(item.ts || Date.now()),
+          message: String(item.message),
+        })
+      }
+    })
     setServerTimeline((prev) => {
       const byId = new Map()
       prev.forEach((item) => {
@@ -443,8 +452,8 @@ export default function GameRoomPage() {
         winnerName: winnerObj?.name || snapshot.winnerId || '',
         winReasonLabel: snapshot.winReasonLabel || '',
         players: snapshot.players,
-        serverTimeline: serverTimelineRef.current,
-        localNotices: localNoticesRef.current,
+        serverTimeline: Array.from(fullServerTimelineRef.current.values()),
+        localNotices: fullLocalNoticesRef.current,
       })
       const finishData = {
         roomId: targetRoomId,
@@ -1518,8 +1527,8 @@ export default function GameRoomPage() {
       winnerName: winnerObj?.name || gameState.winnerId || '',
       winReasonLabel: gameState.winReasonLabel || '',
       players: gameState.players,
-      serverTimeline,
-      localNotices,
+      serverTimeline: Array.from(fullServerTimelineRef.current.values()),
+      localNotices: fullLocalNoticesRef.current,
     })
   }, [
     resolvedRoomId,
