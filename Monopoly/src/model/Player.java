@@ -3,6 +3,7 @@ package model;
 import model.item.Inventory;
 import model.tile.PropertyTile;
 import model.tile.RailroadProperty;
+import model.tile.StreetProperty;
 import model.tile.UtilityProperty;
 
 import java.util.ArrayList;
@@ -18,6 +19,14 @@ import java.util.List;
  * Mọi biến động tài sản/trạng thái phải thông qua các method nghiệp vụ xác thực.
  */
 public class Player {
+    public static final int BAIL_AMOUNT = 50_000;
+    public static final int GHOST_START_GRUDGE = 1;
+    public static final int GHOST_GRUDGE_PER_TURN = 1;
+    public static final int GHOST_NUDGE_COST = 2;
+    public static final int GHOST_MAX_GRUDGE = 10;
+    public static final int GHOST_REVIVAL_MIN_CASH = 400_000;
+    public static final int MAX_CONSECUTIVE_AFK_TURNS = 10;
+
     private final String id;
     private final String name;
     private int money;
@@ -27,6 +36,18 @@ public class Player {
     private final Inventory inventory;
     private boolean isBot;
     private int turnsInJail;
+    private int pendingDebt;
+    private Player pendingCreditor;
+    private boolean pendingDebtIsBail;
+
+    // Ghost / Vengeance & AFK tracking
+    private String nemesisId;
+    private int grudgePoints;
+    private PropertyTile.HauntEffect ghostCursePreference = PropertyTile.HauntEffect.RENT_HALVED;
+    private String lastHauntedByGhostId;
+    private int consecutiveAfkTurns;
+    private Player pendingBankruptcyCreditor;
+    private boolean insolvent;
 
     public Player(String id, String name, int initialMoney) {
         this.id = id;
@@ -99,18 +120,31 @@ public class Player {
         return false;
     }
 
-    public synchronized boolean pay(int amount, Player receiver) {
+    public boolean pay(int amount, Player receiver) {
         if (amount <= 0) {
             return false;
         }
-        if (this.money >= amount) {
-            this.money -= amount;
-            if (receiver != null) {
-                receiver.addMoney(amount);
+        boolean paid = false;
+        synchronized (this) {
+            if (this.money >= amount) {
+                this.money -= amount;
+                paid = true;
             }
-            return true;
         }
-        return false;
+        if (paid && receiver != null) {
+            receiver.addMoney(amount);
+        }
+        return paid;
+    }
+
+    public synchronized void receivePropertyInternal(PropertyTile prop) {
+        if (prop == null) {
+            return;
+        }
+        if (!this.ownedProperties.contains(prop)) {
+            this.ownedProperties.add(prop);
+        }
+        prop.setOwner(this);
     }
 
     public synchronized void buyProperty(PropertyTile property) {
@@ -121,44 +155,206 @@ public class Player {
         }
     }
 
-    public synchronized void transferProperty(PropertyTile property, Player newOwner) {
-        if (property == null || !this.ownedProperties.contains(property)) {
+    public void transferProperty(PropertyTile property, Player newOwner) {
+        if (property == null) {
             return;
         }
-        this.ownedProperties.remove(property);
-        if (newOwner != null) {
-            newOwner.getOwnedProperties().add(property);
-            property.setOwner(newOwner);
+        synchronized (this) {
+            if (!this.ownedProperties.contains(property)) {
+                return;
+            }
+            this.ownedProperties.remove(property);
+            if (newOwner == null) {
+                property.setOwner(null); // Trả lại về ngân hàng
+                return;
+            }
+        }
+        if (newOwner == this) {
+            receivePropertyInternal(property);
         } else {
-            property.setOwner(null); // Trả lại về ngân hàng
+            newOwner.receivePropertyInternal(property);
         }
     }
 
-    public synchronized void declareBankruptcy(Player creditor) {
-        this.status = PlayerStatus.BANKRUPT;
+    public void declareBankruptcy(Player creditor) {
+        evacuateAssetsAndSetStatus(creditor, PlayerStatus.BANKRUPT);
+    }
 
-        // Bàn giao toàn bộ tài sản cho chủ nợ (nếu có) hoặc trả về ngân hàng
-        for (PropertyTile prop : new ArrayList<>(this.ownedProperties)) {
-            if (creditor != null) {
-                creditor.getOwnedProperties().add(prop);
-                prop.setOwner(creditor);
+    public void enterGhostMode(Player creditor) {
+        evacuateAssetsAndSetStatus(creditor, PlayerStatus.GHOST);
+    }
+
+    private void evacuateAssetsAndSetStatus(Player creditor, PlayerStatus targetStatus) {
+        List<PropertyTile> propsToTransfer;
+        int remainingMoney;
+        synchronized (this) {
+            this.status = targetStatus;
+            this.turnsInJail = 0;
+            this.rentShieldActive = false;
+            this.pendingDebt = 0;
+            this.pendingCreditor = null;
+            this.pendingDebtIsBail = false;
+            this.insolvent = false;
+            this.pendingBankruptcyCreditor = null;
+
+            if (targetStatus == PlayerStatus.GHOST) {
+                this.nemesisId = (creditor != null && creditor != this) ? creditor.getId() : null;
+                this.grudgePoints = GHOST_START_GRUDGE;
+                if (this.ghostCursePreference == null || this.ghostCursePreference == PropertyTile.HauntEffect.NONE) {
+                    this.ghostCursePreference = PropertyTile.HauntEffect.RENT_HALVED;
+                }
             } else {
-                prop.setOwner(null);
+                this.nemesisId = null;
+                this.grudgePoints = 0;
+            }
+
+            propsToTransfer = new ArrayList<>(this.ownedProperties);
+            this.ownedProperties.clear();
+            remainingMoney = this.money;
+            this.money = 0;
+
+            if (creditor == null || creditor == this) {
+                for (PropertyTile prop : propsToTransfer) {
+                    prop.setMortgaged(false);
+                    prop.clearHaunt();
+                    if (prop instanceof StreetProperty) {
+                        StreetProperty sp = (StreetProperty) prop;
+                        sp.setHouseCount(0);
+                        sp.setHasHotel(false);
+                    } else if (prop instanceof RailroadProperty) {
+                        ((RailroadProperty) prop).setUpgradeLevel(0);
+                    }
+                    prop.setOwner(null);
+                }
             }
         }
-        this.ownedProperties.clear();
 
-        // Chuyển toàn bộ tiền còn lại cho chủ nợ trước khi xóa về 0
-        if (creditor != null && this.money > 0) {
-            creditor.addMoney(this.money);
+        if (creditor != null && creditor != this) {
+            for (PropertyTile prop : propsToTransfer) {
+                creditor.receivePropertyInternal(prop);
+            }
+            if (remainingMoney > 0) {
+                creditor.addMoney(remainingMoney);
+            }
         }
-        this.money = 0;
+    }
+
+    public synchronized boolean isLiving() {
+        return this.status == PlayerStatus.ACTIVE || this.status == PlayerStatus.IN_JAIL;
+    }
+
+    public synchronized boolean isGhost() {
+        return this.status == PlayerStatus.GHOST;
+    }
+
+    public synchronized void moveGhost(int steps) {
+        setPosition(this.position + steps);
+    }
+
+    public synchronized void reviveFromGhost(int cashAmount) {
+        this.status = PlayerStatus.ACTIVE;
+        if (cashAmount > 0) {
+            this.money += cashAmount;
+        }
+        this.nemesisId = null;
+        this.grudgePoints = 0;
+        this.consecutiveAfkTurns = 0;
+        this.turnsInJail = 0;
+        this.insolvent = false;
+        this.pendingBankruptcyCreditor = null;
+        clearDebt();
+    }
+
+    public synchronized String getNemesisId() {
+        return this.nemesisId;
+    }
+
+    public synchronized void setNemesisId(String nemesisId) {
+        this.nemesisId = nemesisId;
+    }
+
+    public synchronized int getGrudgePoints() {
+        return this.grudgePoints;
+    }
+
+    public synchronized void setGrudgePoints(int grudgePoints) {
+        this.grudgePoints = Math.max(0, Math.min(GHOST_MAX_GRUDGE, grudgePoints));
+    }
+
+    public synchronized void addGrudgePoints(int amount) {
+        if (amount > 0) {
+            this.grudgePoints = Math.min(GHOST_MAX_GRUDGE, this.grudgePoints + amount);
+        }
+    }
+
+    public synchronized boolean deductGrudgePoints(int amount) {
+        if (amount > 0 && this.grudgePoints >= amount) {
+            this.grudgePoints -= amount;
+            return true;
+        }
+        return false;
+    }
+
+    public synchronized PropertyTile.HauntEffect getGhostCursePreference() {
+        return this.ghostCursePreference == null
+                ? PropertyTile.HauntEffect.RENT_HALVED
+                : this.ghostCursePreference;
+    }
+
+    public synchronized void setGhostCursePreference(PropertyTile.HauntEffect effect) {
+        if (effect == null || effect == PropertyTile.HauntEffect.NONE) {
+            this.ghostCursePreference = PropertyTile.HauntEffect.RENT_HALVED;
+        } else {
+            this.ghostCursePreference = effect;
+        }
+    }
+
+    public synchronized String getLastHauntedByGhostId() {
+        return this.lastHauntedByGhostId;
+    }
+
+    public synchronized void setLastHauntedByGhostId(String lastHauntedByGhostId) {
+        this.lastHauntedByGhostId = lastHauntedByGhostId;
+    }
+
+    public synchronized int getConsecutiveAfkTurns() {
+        return this.consecutiveAfkTurns;
+    }
+
+    public synchronized void setConsecutiveAfkTurns(int consecutiveAfkTurns) {
+        this.consecutiveAfkTurns = Math.max(0, consecutiveAfkTurns);
+    }
+
+    public synchronized void incrementConsecutiveAfkTurns() {
+        this.consecutiveAfkTurns++;
+    }
+
+    public synchronized void resetConsecutiveAfkTurns() {
+        this.consecutiveAfkTurns = 0;
+    }
+
+    public synchronized void registerInsolvent(Player creditor) {
+        this.insolvent = true;
+        this.pendingBankruptcyCreditor = creditor;
+    }
+
+    public synchronized boolean isInsolvent() {
+        return this.insolvent;
+    }
+
+    public synchronized Player getPendingBankruptcyCreditor() {
+        return this.pendingBankruptcyCreditor;
+    }
+
+    public synchronized void clearInsolvent() {
+        this.insolvent = false;
+        this.pendingBankruptcyCreditor = null;
     }
 
     public synchronized int getRailroadCount() {
         int count = 0;
         for (PropertyTile prop : ownedProperties) {
-            if (prop instanceof RailroadProperty) {
+            if (prop instanceof RailroadProperty && !prop.isMortgaged()) {
                 count++;
             }
         }
@@ -168,7 +364,7 @@ public class Player {
     public synchronized int getUtilityCount() {
         int count = 0;
         for (PropertyTile prop : ownedProperties) {
-            if (prop instanceof UtilityProperty) {
+            if (prop instanceof UtilityProperty && !prop.isMortgaged()) {
                 count++;
             }
         }
@@ -176,7 +372,7 @@ public class Player {
     }
 
     public synchronized List<PropertyTile> getOwnedProperties() {
-        return this.ownedProperties;
+        return Collections.unmodifiableList(new ArrayList<>(this.ownedProperties));
     }
 
     private boolean rentShieldActive = false;
@@ -199,9 +395,16 @@ public class Player {
         int oldPosition = this.position;
         setPosition(this.position + steps);
 
-        // Thưởng $200 khi vượt qua hoặc dừng đúng ô GO (index 0) nếu không ở tù
-        if (this.position < oldPosition && this.status != PlayerStatus.IN_JAIL) {
-            addMoney(200);
+        // Chỉ thưởng $200 khi đi tiến (steps > 0), không ở tù và thực sự đi qua GO
+        if (steps > 0 && this.status != PlayerStatus.IN_JAIL) {
+            int totalPos = oldPosition + steps;
+            int lapsPassed = totalPos / 40;
+            if (this.position == 0 && lapsPassed > 0) {
+                lapsPassed--;
+            }
+            if (lapsPassed > 0) {
+                addMoney(200_000 * lapsPassed);
+            }
         }
     }
 
@@ -212,11 +415,74 @@ public class Player {
     }
 
     public synchronized boolean payBail() {
-        if (this.status == PlayerStatus.IN_JAIL && deductMoney(50)) {
+        if (this.status == PlayerStatus.IN_JAIL && deductMoney(BAIL_AMOUNT)) {
             this.status = PlayerStatus.ACTIVE;
             this.turnsInJail = 0;
             return true;
         }
         return false;
+    }
+
+    public synchronized void registerDebt(int amount, Player creditor, boolean isBail) {
+        this.pendingDebt = Math.max(0, amount);
+        this.pendingCreditor = creditor;
+        this.pendingDebtIsBail = isBail;
+    }
+
+    public synchronized boolean hasPendingDebt() {
+        return this.pendingDebt > 0;
+    }
+
+    public synchronized int getPendingDebt() {
+        return this.pendingDebt;
+    }
+
+    public synchronized Player getPendingCreditor() {
+        return this.pendingCreditor;
+    }
+
+    public synchronized boolean isPendingDebtIsBail() {
+        return this.pendingDebtIsBail;
+    }
+
+    public synchronized void clearDebt() {
+        this.pendingDebt = 0;
+        this.pendingCreditor = null;
+        this.pendingDebtIsBail = false;
+    }
+
+    public synchronized int getLiquidationValue() {
+        int total = 0;
+        for (PropertyTile p : this.ownedProperties) {
+            int buildingValue = 0;
+            if (p instanceof StreetProperty) {
+                StreetProperty sp = (StreetProperty) p;
+                int cost = sp.getBuildingCost();
+                buildingValue = sp.isHasHotel() ? 5 * cost : sp.getHouseCount() * cost;
+            } else if (p instanceof RailroadProperty) {
+                RailroadProperty rr = (RailroadProperty) p;
+                buildingValue = rr.getUpgradeLevel() * rr.getBuildingCost();
+            }
+            total += (p.getPrice() + buildingValue) / 2;
+        }
+        return total;
+    }
+
+    public synchronized int getNetWorth() {
+        int total = this.money;
+        for (PropertyTile p : this.ownedProperties) {
+            int propVal = p.isMortgaged() ? (p.getPrice() / 2) : p.getPrice();
+            int buildingValue = 0;
+            if (p instanceof StreetProperty) {
+                StreetProperty sp = (StreetProperty) p;
+                int cost = sp.getBuildingCost();
+                buildingValue = sp.isHasHotel() ? 5 * cost : sp.getHouseCount() * cost;
+            } else if (p instanceof RailroadProperty) {
+                RailroadProperty rr = (RailroadProperty) p;
+                buildingValue = rr.getUpgradeLevel() * rr.getBuildingCost();
+            }
+            total += propVal + buildingValue;
+        }
+        return total;
     }
 }

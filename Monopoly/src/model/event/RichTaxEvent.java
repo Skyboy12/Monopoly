@@ -29,7 +29,7 @@ public class RichTaxEvent extends GameEvent {
         }
         List<Player> activePlayers = new ArrayList<>();
         for (Player p : room.getPlayers()) {
-            if (p.getStatus() != PlayerStatus.BANKRUPT) {
+            if (p.isLiving()) {
                 activePlayers.add(p);
             }
         }

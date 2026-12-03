@@ -11,6 +11,8 @@ import model.GameRoom;
  * Nếu sở hữu cả 2 tiện ích: tiền thuê = diceTotal * 10.
  */
 public class UtilityProperty extends PropertyTile {
+    public static final int SINGLE_MULTIPLIER = 4_000;
+    public static final int DOUBLE_MULTIPLIER = 10_000;
 
     public UtilityProperty(int index, String name, int price) {
         super(index, name, price);
@@ -18,7 +20,7 @@ public class UtilityProperty extends PropertyTile {
 
     @Override
     public int calculateRent(GameRoom room) {
-        if (getOwner() == null) {
+        if (getOwner() == null || isMortgaged()) {
             return 0;
         }
 
@@ -27,12 +29,18 @@ public class UtilityProperty extends PropertyTile {
             return 0;
         }
 
-        // Gọi getTotal() từ đối tượng Dice, tránh so sánh trực tiếp Dice với int
         int diceTotal = (room != null && room.getLastDice() != null && room.getLastDice().getTotal() > 0)
                 ? room.getLastDice().getTotal()
                 : 7;
 
-        int multiplier = (utilityCount >= 2) ? 10 : 4;
+        int multiplier = (utilityCount >= 2) ? DOUBLE_MULTIPLIER : SINGLE_MULTIPLIER;
+
+        boolean onRoomBoard = (room != null
+                && room.getBoard() != null
+                && room.getBoard().getTile(getIndex()) == this);
+        if (onRoomBoard) {
+            multiplier += getOwner().getRailroadCount() * 1_000;
+        }
 
         return diceTotal * multiplier;
     }

@@ -3,6 +3,8 @@ package model.item;
 import model.GameRoom;
 import model.Player;
 import model.tile.PropertyTile;
+import model.tile.RailroadProperty;
+import model.tile.StreetProperty;
 import model.tile.Tile;
 
 /**
@@ -16,8 +18,24 @@ public class HostileTakeoverItem extends Item {
                 "HOSTILE_TAKEOVER",
                 "Cưỡng chế Thu mua",
                 "Trả tiền niêm yết để mua đứt 1 ô đất bất kỳ của đối thủ.",
-                ItemTriggerPhase.AWAITING_DECISION
+                ItemTriggerPhase.PRE_ROLL_OR_DECISION
         );
+    }
+
+    public int getTakeoverCost(PropertyTile prop) {
+        if (prop == null) {
+            return 0;
+        }
+        int buildingValue = 0;
+        if (prop instanceof StreetProperty) {
+            StreetProperty sp = (StreetProperty) prop;
+            int buildingCost = sp.getBuildingCost();
+            buildingValue = sp.isHasHotel() ? (5 * buildingCost) : (sp.getHouseCount() * buildingCost);
+        } else if (prop instanceof RailroadProperty) {
+            RailroadProperty rr = (RailroadProperty) prop;
+            buildingValue = rr.getUpgradeLevel() * rr.getBuildingCost();
+        }
+        return prop.getPrice() + buildingValue;
     }
 
     @Override
@@ -31,7 +49,7 @@ public class HostileTakeoverItem extends Item {
             return false;
         }
         PropertyTile prop = (PropertyTile) tile;
-        return prop.hasOwner() && prop.getOwner() != user && user.getMoney() >= prop.getPrice();
+        return prop.hasOwner() && prop.getOwner() != user && user.getMoney() >= getTakeoverCost(prop);
     }
 
     @Override
@@ -41,7 +59,7 @@ public class HostileTakeoverItem extends Item {
         }
         PropertyTile prop = (PropertyTile) room.getBoard().getTile(context.getTargetTileIndex());
         Player oldOwner = prop.getOwner();
-        if (!user.pay(prop.getPrice(), oldOwner)) {
+        if (!user.pay(getTakeoverCost(prop), oldOwner)) {
             return false;
         }
         oldOwner.transferProperty(prop, user);

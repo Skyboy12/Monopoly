@@ -1,5 +1,7 @@
 package server.dto;
 
+import server.gateway.SimpleJson;
+
 import java.time.Instant;
 
 /**
@@ -29,9 +31,9 @@ public class ApiErrorResponse {
     public String toJson() {
         return String.format(
                 "{\"error\":\"%s\",\"message\":\"%s\",\"roomId\":%s,\"turnId\":%d,\"timestamp\":\"%s\"}",
-                code,
-                message,
-                roomId == null ? "null" : ("\"" + roomId + "\""),
+                SimpleJson.escape(code),
+                SimpleJson.escape(message),
+                roomId == null ? "null" : ("\"" + SimpleJson.escape(roomId) + "\""),
                 turnId,
                 timestamp.toString()
         );

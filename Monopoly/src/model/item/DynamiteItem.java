@@ -16,7 +16,7 @@ public class DynamiteItem extends Item {
                 "DYNAMITE",
                 "Thùng Thuốc nổ",
                 "Phá hủy toàn bộ nhà và khách sạn trên một ô đất chỉ định.",
-                ItemTriggerPhase.AWAITING_DECISION
+                ItemTriggerPhase.PRE_ROLL_OR_DECISION
         );
     }
 
@@ -31,7 +31,9 @@ public class DynamiteItem extends Item {
             return false;
         }
         StreetProperty street = (StreetProperty) tile;
-        return street.getHouseCount() > 0 || street.isHasHotel();
+        return street.hasOwner()
+                && street.getOwner() != user
+                && (street.getHouseCount() > 0 || street.isHasHotel());
     }
 
     @Override

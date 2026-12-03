@@ -2,133 +2,152 @@ package engine.bot;
 
 import engine.GameEngine;
 import engine.TurnPhase;
-
 import model.GameRoom;
 import model.Player;
-import model.PlayerStatus;
 import model.RoomStatus;
 import model.tile.PropertyTile;
+import model.tile.TaxTile;
 import model.tile.Tile;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
 
 /**
  * Controller tự động cho người chơi bot hoặc khi người chơi timeout.
- *
- * Bot mua tài sản khi số dư >= 3 lần giá mua.
+ * Ủy quyền toàn bộ quyết định cho {@link BotStrategy} mà không giữ lock {@code room}.
  */
 public class BotController {
 
-    public static void processBotTurn(GameEngine engine) {
+    private static final BotStrategy DEFAULT_STRATEGY = new DefaultBotStrategy();
 
-        // Kiểm tra engine
+    public static void processBotTurn(GameEngine engine) {
         if (engine == null) {
             return;
         }
 
-        // 1. Lấy người chơi hiện tại
         GameRoom room = engine.getRoom();
+        if (room.getStatus() != RoomStatus.PLAYING) {
+            return;
+        }
+
         Player player = room.getCurrentPlayer();
-
-        if (player == null || room.getStatus() != RoomStatus.PLAYING) {
+        if (player == null) {
             return;
         }
 
-        String playerId = player.getId();
-        int turnId = room.getTurnId();
-
-        // 2. Xử lý lượt bot
-        while (engine.isBotTurnActive(
-                room.getId(), playerId, turnId)) {
-
-            player = room.getCurrentPlayer();
-
-            if (player == null || !player.getId().equals(playerId)) {
-                return;
-            }
-
-            TurnPhase phase = engine.getBotActionPhase(
-                    room.getId(), playerId, turnId
-            );
-
-            // Nếu đang ở tù thì bỏ lượt, không xử lý tiền chuộc.
-            if (phase == TurnPhase.AWAITING_ROLL
-                    && player.getStatus() == PlayerStatus.IN_JAIL) {
-
-                engine.endTurn(playerId, turnId);
-                return;
-            }
-
-            // 3. Gieo xúc xắc
-            if (phase == TurnPhase.AWAITING_ROLL) {
-
-                if (!engine.rollDice(playerId, turnId)) {
-                    return;
-                }
-
-                continue;
-            }
-
-            // 4. Quyết định mua đất
-            if (phase == TurnPhase.AWAITING_DECISION) {
-
-                buyIfWorthwhile(engine, room, playerId, turnId);
-
-                // 5. Kết thúc lượt
-                if (!engine.endTurn(playerId, turnId)) {
-                    return;
-                }
-
-                // Nếu gieo đôi thì tiếp tục lượt hiện tại.
-                if (room.getTurnId() == turnId
-                        && room.getCurrentPlayer() != null
-                        && room.getCurrentPlayer().getId().equals(playerId)
-                        && engine.getBotActionPhase(
-                                room.getId(), playerId, turnId
-                        ) == TurnPhase.AWAITING_ROLL) {
-
-                    continue;
-                }
-
-                return;
-            }
-
-            // Không xử lý khi phase không hợp lệ.
-            return;
-        }
+        DEFAULT_STRATEGY.playTurn(engine, player);
     }
 
     /**
-     * Bot mua đất nếu đủ tiền.
+     * Xử lý can thiệp xúc xắc tự động cho các Bóng ma là Bot trong pha AWAITING_GHOST_INTERRUPT.
+     * Không giữ lock {@code room} khi gọi các command của {@link GameEngine}.
      */
-    private static void buyIfWorthwhile(
-            GameEngine engine,
-            GameRoom room,
-            String playerId,
-            int turnId) {
+    public static void processGhostInterruptBots(GameEngine engine) {
+        if (engine == null) {
+            return;
+        }
+        GameRoom room = engine.getRoom();
+        if (room.getStatus() != RoomStatus.PLAYING
+                || engine.getEffectivePhase() != TurnPhase.AWAITING_GHOST_INTERRUPT) {
+            return;
+        }
 
+        GameEngine.GhostInterruptSnapshot snapshot = engine.getGhostInterruptSnapshot();
+        if (snapshot == null) {
+            return;
+        }
+
+        List<String> botGhostIds = new ArrayList<>();
         synchronized (room) {
-
-            Player player = room.getCurrentPlayer();
-
-            if (player == null || !player.getId().equals(playerId)
-                    || room.getTurnId() != turnId) {
-                return;
-            }
-
-            Tile tile = room.getBoard().getTile(player.getPosition());
-
-            if (!(tile instanceof PropertyTile)) {
-                return;
-            }
-
-            PropertyTile property = (PropertyTile) tile;
-
-            long requiredMoney = 3L * property.getPrice();
-
-            if (!property.hasOwner()
-                    && player.getMoney() >= requiredMoney) {
-
-                engine.buyProperty(playerId, turnId);
+            for (String ghostId : snapshot.getEligibleGhostIds()) {
+                if (snapshot.getPassedGhostIds().contains(ghostId)) {
+                    continue;
+                }
+                for (Player p : room.getPlayers()) {
+                    if (p.getId().equals(ghostId) && p.isBot() && p.isGhost()) {
+                        botGhostIds.add(ghostId);
+                        break;
+                    }
+                }
             }
         }
+
+        for (String ghostId : botGhostIds) {
+            GameEngine.GhostInterruptSnapshot current = engine.getGhostInterruptSnapshot();
+            if (current == null || engine.getEffectivePhase() != TurnPhase.AWAITING_GHOST_INTERRUPT) {
+                return;
+            }
+            int chosenDelta = evaluateNudgeDelta(room, ghostId, current);
+            if (chosenDelta != 0) {
+                GameEngine.ActionResult res = engine.ghostNudgeDice(
+                        room.getId(), ghostId, current.getTurnId(), chosenDelta,
+                        UUID.randomUUID().toString(), false
+                );
+                if (res.isSuccess()) {
+                    return;
+                }
+            }
+            engine.ghostPassInterrupt(
+                    room.getId(), ghostId, current.getTurnId(),
+                    UUID.randomUUID().toString(), false
+            );
+        }
+    }
+
+    private static int evaluateNudgeDelta(
+            GameRoom room, String ghostId, GameEngine.GhostInterruptSnapshot snap) {
+        synchronized (room) {
+            Player roller = null;
+            Player ghost = null;
+            for (Player p : room.getPlayers()) {
+                if (p.getId().equals(snap.getRollerId())) {
+                    roller = p;
+                } else if (p.getId().equals(ghostId)) {
+                    ghost = p;
+                }
+            }
+            if (roller == null || ghost == null || ghost.getGrudgePoints() < Player.GHOST_NUDGE_COST) {
+                return 0;
+            }
+            int basePos = snap.getFromPosition() + snap.getTotal();
+            int baseDanger = tileDangerForRoller(room, roller, basePos);
+            int minusDanger = snap.isCanDecrease()
+                    ? tileDangerForRoller(room, roller, basePos - 1)
+                    : Integer.MIN_VALUE;
+            int plusDanger = snap.isCanIncrease()
+                    ? tileDangerForRoller(room, roller, basePos + 1)
+                    : Integer.MIN_VALUE;
+
+            int bestDelta = 0;
+            int bestDanger = baseDanger;
+            if (minusDanger > bestDanger) {
+                bestDanger = minusDanger;
+                bestDelta = -1;
+            }
+            if (plusDanger > bestDanger) {
+                bestDanger = plusDanger;
+                bestDelta = 1;
+            }
+            return bestDanger > baseDanger ? bestDelta : 0;
+        }
+    }
+
+    private static int tileDangerForRoller(GameRoom room, Player roller, int rawIndex) {
+        int idx = ((rawIndex % 40) + 40) % 40;
+        Tile t = room.getBoard().getTile(idx);
+        if (t instanceof PropertyTile) {
+            PropertyTile pt = (PropertyTile) t;
+            if (pt.hasOwner() && pt.getOwner() != roller && !pt.isMortgaged() && !pt.isFrozen()) {
+                int rent = pt.calculateRent(room) * Math.max(1, room.getRentMultiplier());
+                if (pt.isRentHalvedByHaunt()) {
+                    rent /= 2;
+                }
+                return rent;
+            }
+        } else if (t instanceof TaxTile) {
+            return ((TaxTile) t).calculateTax(roller, room);
+        }
+        return 0;
     }
 }

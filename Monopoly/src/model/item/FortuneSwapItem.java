@@ -3,11 +3,12 @@ package model.item;
 import model.GameRoom;
 import model.Player;
 import model.PlayerStatus;
-import model.tile.PropertyTile;
 
 /**
  * Gậy Đổi Vận (Fortune Swap):
- * Hoán đổi vị trí trên bàn cờ với người chơi giàu nhất bàn (pha AWAITING_DECISION).
+ * Hoán đổi vị trí trên bàn cờ với một đối thủ đang hoạt động (ưu tiên đối thủ chỉ định
+ * hoặc người chơi có tổng tài sản cao nhất trong các đối thủ đang tự do).
+ * Sử dụng được cả trước khi gieo xúc xắc (AWAITING_ROLL) lẫn sau khi gieo (AWAITING_DECISION).
  */
 public class FortuneSwapItem extends Item {
 
@@ -15,27 +16,31 @@ public class FortuneSwapItem extends Item {
         super(
                 "FORTUNE_SWAP",
                 "Gậy Đổi Vận",
-                "Hoán đổi vị trí trên bàn cờ với người chơi có tổng tài sản cao nhất.",
-                ItemTriggerPhase.AWAITING_DECISION
+                "Hoán đổi vị trí trên bàn cờ với đối thủ đang hoạt động (dùng trước hoặc sau khi gieo xúc xắc).",
+                ItemTriggerPhase.PRE_ROLL_OR_DECISION
         );
     }
 
-    private int calculateTotalWealth(Player player) {
-        int wealth = player.getMoney();
-        for (PropertyTile prop : player.getOwnedProperties()) {
-            wealth += prop.getPrice();
+    public Player resolveTargetOpponent(Player user, GameRoom room, ItemTargetContext context) {
+        if (user == null || room == null) {
+            return null;
         }
-        return wealth;
-    }
-
-    private Player findRichestOther(Player user, GameRoom room) {
+        if (context != null && context.getTargetPlayerId() != null && !context.getTargetPlayerId().isBlank()) {
+            String targetId = context.getTargetPlayerId();
+            for (Player p : room.getPlayers()) {
+                if (p != user && p.getStatus() == PlayerStatus.ACTIVE && targetId.equals(p.getId())) {
+                    return p;
+                }
+            }
+            return null;
+        }
         Player richest = null;
         int maxWealth = Integer.MIN_VALUE;
         for (Player p : room.getPlayers()) {
-            if (p == user || p.getStatus() == PlayerStatus.BANKRUPT) {
+            if (p == user || p.getStatus() != PlayerStatus.ACTIVE) {
                 continue;
             }
-            int wealth = calculateTotalWealth(p);
+            int wealth = p.getNetWorth();
             if (wealth > maxWealth) {
                 maxWealth = wealth;
                 richest = p;
@@ -46,22 +51,21 @@ public class FortuneSwapItem extends Item {
 
     @Override
     public boolean canUse(Player user, GameRoom room, ItemTargetContext context) {
-        if (user == null || room == null) {
+        if (user == null || room == null || user.getStatus() != PlayerStatus.ACTIVE) {
             return false;
         }
-        Player richest = findRichestOther(user, room);
-        return richest != null && calculateTotalWealth(richest) > calculateTotalWealth(user);
+        return resolveTargetOpponent(user, room, context) != null;
     }
 
     @Override
     public boolean applyEffect(Player user, GameRoom room, ItemTargetContext context) {
-        if (!canUse(user, room, context)) {
+        Player target = resolveTargetOpponent(user, room, context);
+        if (target == null) {
             return false;
         }
-        Player richest = findRichestOther(user, room);
         int userPos = user.getPosition();
-        user.setPosition(richest.getPosition());
-        richest.setPosition(userPos);
+        user.setPosition(target.getPosition());
+        target.setPosition(userPos);
         return true;
     }
 }
