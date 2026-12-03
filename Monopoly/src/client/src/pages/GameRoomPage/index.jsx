@@ -88,21 +88,21 @@ function isItemPhaseCompatible(enginePhase, triggerPhase) {
   return false
 }
 
-function ItemIcon({ itemId }) {
+function ItemIcon({ itemId, size = 18 }) {
   switch (itemId) {
     case 'MAGIC_DICE':
-      return <Wand2 size={18} />
+      return <Wand2 size={size} />
     case 'RENT_SHIELD':
-      return <ShieldCheck size={18} />
+      return <ShieldCheck size={size} />
     case 'DYNAMITE':
-      return <Flame size={18} />
+      return <Flame size={size} />
     case 'ARREST_WARRANT':
-      return <Gavel size={18} />
+      return <Gavel size={size} />
     case 'FORTUNE_SWAP':
-      return <Shuffle size={18} />
+      return <Shuffle size={size} />
     case 'HOSTILE_TAKEOVER':
     default:
-      return <Zap size={18} />
+      return <Zap size={size} />
   }
 }
 
@@ -2569,6 +2569,7 @@ export default function GameRoomPage() {
                     : player.ownedCount ?? 0
                 const afkTurns = Number(player.consecutiveAfkTurns ?? 0)
                 const isGhostPlayer = player.status === 'GHOST'
+                const playerItems = Array.isArray(player.items) ? player.items.slice(0, 5) : []
                 return (
                   <div
                     className={`player-row ${isTurn ? 'is-current' : ''} ${player.status === 'BANKRUPT' ? 'is-bankrupt' : ''} ${isGhostPlayer ? 'is-ghost' : ''} ${highlightedPlayerId === player.id ? 'is-highlighted' : ''}`}
@@ -2579,56 +2580,91 @@ export default function GameRoomPage() {
                       setPinnedPlayerId((prev) => (prev === player.id ? null : player.id))
                     }
                   >
-                    <div className="player-info">
-                      <div className="player-avatar" style={{ background: player.color }}>
-                        {isGhostPlayer ? '👻' : player.avatar}
+                    <div className="player-row-main">
+                      <div className="player-info">
+                        <div className="player-avatar" style={{ background: player.color }}>
+                          {isGhostPlayer ? '👻' : player.avatar}
+                        </div>
+                        <div>
+                          <h4>
+                            <em className="player-seat-badge">P{player.seatNumber}</em>
+                            {player.name}
+                            {player.id === gameState.hostId && ' ★'}
+                            {player.id === playerId && ' (Bạn)'}
+                            {player.isBot && ' [Bot]'}
+                            {isTurn && <i />}
+                          </h4>
+                          <p>
+                            <Home size={10} style={{ display: 'inline', verticalAlign: '-1px', marginRight: 3 }} />
+                            {ownedCount} đất <b className="meta-dot">•</b>{' '}
+                            {player.status === 'IN_JAIL'
+                              ? `Trong tù (${player.turnsInJail ?? 0}/3)`
+                              : player.status === 'BANKRUPT'
+                                ? 'Phá sản'
+                                : isGhostPlayer
+                                  ? `Bóng ma • ${tileAt?.name || `Ô #${player.position}`}`
+                                  : tileAt?.name || `Ô #${player.position}`}
+                          </p>
+                          {(isGhostPlayer || (afkTurns > 0 && player.status !== 'BANKRUPT')) && (
+                            <div className="player-badges-row">
+                              {isGhostPlayer && (
+                                <span className="badge-ghost">
+                                  👻 Bóng ma • Oán hận: {player.grudgePoints ?? 0}
+                                </span>
+                              )}
+                              {afkTurns > 0 && player.status !== 'BANKRUPT' && (
+                                <span className="badge-afk">AFK {afkTurns}/10</span>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       </div>
-                      <div>
-                        <h4>
-                          <em className="player-seat-badge">P{player.seatNumber}</em>
-                          {player.name}
-                          {player.id === gameState.hostId && ' ★'}
-                          {player.id === playerId && ' (Bạn)'}
-                          {player.isBot && ' [Bot]'}
-                          {isTurn && <i />}
-                        </h4>
-                        <p>
-                          <Home size={10} style={{ display: 'inline', verticalAlign: '-1px', marginRight: 3 }} />
-                          {ownedCount} đất <b className="meta-dot">•</b>{' '}
-                          {player.status === 'IN_JAIL'
-                            ? `Trong tù (${player.turnsInJail ?? 0}/3)`
-                            : player.status === 'BANKRUPT'
-                              ? 'Phá sản'
-                              : isGhostPlayer
-                                ? `Bóng ma • ${tileAt?.name || `Ô #${player.position}`}`
-                                : tileAt?.name || `Ô #${player.position}`}
-                        </p>
-                        {(isGhostPlayer || (afkTurns > 0 && player.status !== 'BANKRUPT')) && (
-                          <div className="player-badges-row">
-                            {isGhostPlayer && (
-                              <span className="badge-ghost">
-                                👻 Bóng ma • Oán hận: {player.grudgePoints ?? 0}
-                              </span>
-                            )}
-                            {afkTurns > 0 && player.status !== 'BANKRUPT' && (
-                              <span className="badge-afk">AFK {afkTurns}/10</span>
-                            )}
-                          </div>
+                      <strong>
+                        {formatMoney(player.money ?? 0)}
+                        {moneyDeltas[player.id] && (
+                          <span
+                            key={moneyDeltas[player.id].key}
+                            className={`money-delta ${moneyDeltas[player.id].diff >= 0 ? 'pos' : 'neg'}`}
+                          >
+                            {moneyDeltas[player.id].diff >= 0 ? '+' : ''}
+                            {formatMoney(moneyDeltas[player.id].diff)}
+                          </span>
                         )}
-                      </div>
+                      </strong>
                     </div>
-                    <strong>
-                      {formatMoney(player.money ?? 0)}
-                      {moneyDeltas[player.id] && (
-                        <span
-                          key={moneyDeltas[player.id].key}
-                          className={`money-delta ${moneyDeltas[player.id].diff >= 0 ? 'pos' : 'neg'}`}
-                        >
-                          {moneyDeltas[player.id].diff >= 0 ? '+' : ''}
-                          {formatMoney(moneyDeltas[player.id].diff)}
-                        </span>
-                      )}
-                    </strong>
+                    <div
+                      className="player-inv-slots"
+                      aria-label={`Kho đồ của ${player.name} (${playerItems.length}/5)`}
+                    >
+                      {Array.from({ length: 5 }, (_, slotIdx) => {
+                        const item = playerItems[slotIdx]
+                        if (!item) {
+                          return (
+                            <span
+                              key={`empty-${slotIdx}`}
+                              className="player-inv-slot is-empty"
+                              title={`Ô kho đồ ${slotIdx + 1}/5 (Trống)`}
+                            />
+                          )
+                        }
+                        const meta = ITEM_UI_META[item.id] || {
+                          label: item.name || item.id,
+                          tone: 'rose',
+                        }
+                        const tooltip = item.description
+                          ? `${item.name || meta.label}: ${item.description}`
+                          : item.name || meta.label
+                        return (
+                          <span
+                            key={`${item.id}-${slotIdx}`}
+                            className={`player-inv-slot is-filled tone-${meta.tone}`}
+                            title={tooltip}
+                          >
+                            <ItemIcon itemId={item.id} size={13} />
+                          </span>
+                        )
+                      })}
+                    </div>
                   </div>
                 )
               })}

@@ -611,3 +611,78 @@ select option{background-color:#0f172a;color:#f8fafc}
     grid-template-columns: 1fr;
   }
 }
+
+/* Player card 5-slot inventory */
+.player-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+}
+
+.player-row-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.player-row-main > strong {
+  font-size: 0.66rem;
+  color: #6ee7b7;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex: none;
+  text-align: right;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.player-inv-slots {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.07);
+}
+
+.player-inv-slot {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  box-sizing: border-box;
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+
+.player-inv-slot.is-empty {
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px dashed rgba(148, 163, 184, 0.24);
+}
+
+.player-inv-slot.is-filled {
+  border: 1px solid rgba(251, 113, 133, 0.42);
+  background: linear-gradient(145deg, rgba(244, 63, 94, 0.22), rgba(7, 12, 27, 0.92));
+  color: #fda4af;
+}
+
+.player-inv-slot.is-filled.tone-sky {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: linear-gradient(145deg, rgba(14, 165, 233, 0.22), rgba(7, 12, 27, 0.92));
+  color: #7dd3fc;
+}
+
+.player-inv-slot.is-filled.tone-amber {
+  border-color: rgba(251, 191, 36, 0.42);
+  background: linear-gradient(145deg, rgba(245, 158, 11, 0.22), rgba(7, 12, 27, 0.92));
+  color: #fcd34d;
+}
+
+.player-inv-slot.is-filled:hover {
+  transform: translateY(-1px);
+  border-color: rgba(255, 255, 255, 0.55);
+}
