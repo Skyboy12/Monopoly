@@ -19,10 +19,14 @@ import model.tile.StreetProperty;
 import model.tile.Tile;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
@@ -32,11 +36,13 @@ import java.util.function.Consumer;
  * validate lượt đi và thực hiện hành động cờ tỷ phú.
  *
  * Server là nguồn sự thật duy nhất.
- * Mọi command được xử lý tuần tự theo từng GameRoom.
+ * Mọi command được xử lý tuần tự theo khóa duy nhất {@code room} (tránh deadlock ABBA).
  */
 public class GameEngine {
 
     public static final int MAX_TURNS = 80;
+    public static final int ORDER_ROLL_TIMEOUT_SECONDS = 30;
+    public static final int GHOST_INTERRUPT_TIMEOUT_SECONDS = 6;
 
     private final GameRoom room;
     private TurnPhase currentPhase;
@@ -48,6 +54,19 @@ public class GameEngine {
     private boolean landedOwnedAtArrival = false;
     private int upgradesCountThisVisit = 0;
     private boolean upgradedThisTurn = false;
+
+    // AFK & Bonus Roll & Ghost Mode state
+    private boolean isBonusRoll = false;
+    private boolean afkCountedThisTurn = false;
+    private String lastManipulatedByGhostId = null;
+    private PendingGhostInterrupt pendingGhostInterrupt = null;
+
+    // Opening Order Roll state
+    private int orderRollRound = 0;
+    private List<String> activeOrderRollPlayerIds = new ArrayList<>();
+    private List<List<String>> orderRollBuckets = new ArrayList<>();
+    private final Map<String, OrderRollRecord> orderRollRecords = new LinkedHashMap<>();
+    private long orderRollSeqCounter = 0L;
 
     // Thông tin khi Bot tiếp quản do timeout.
     private boolean botControlActive;
@@ -71,19 +90,20 @@ public class GameEngine {
         }
 
         this.room = room;
+        this.room.setEngineManaged(true);
         this.currentPhase = TurnPhase.AWAITING_ROLL;
         this.consecutiveDoubles = 0;
     }
 
     // ================= GETTER =================
 
-    public synchronized boolean isUpgradedThisTurn() {
+    public boolean isUpgradedThisTurn() {
         synchronized (room) {
             return upgradedThisTurn;
         }
     }
 
-    public synchronized int getUpgradeableTileIndex() {
+    public int getUpgradeableTileIndex() {
         synchronized (room) {
             if (getActionPhase() != TurnPhase.AWAITING_DECISION) {
                 return -1;
@@ -102,7 +122,10 @@ public class GameEngine {
             Tile tile = room.getBoard().getTile(pos);
             if (tile instanceof StreetProperty) {
                 StreetProperty street = (StreetProperty) tile;
-                if (street.getOwner() != player || street.isMortgaged() || street.isHasHotel()) {
+                if (street.getOwner() != player
+                        || street.isMortgaged()
+                        || street.isHasHotel()
+                        || street.isUpgradeBlockedByHaunt()) {
                     return -1;
                 }
                 if (street.getHouseCount() >= 3 && landedHouseCount < 3) {
@@ -114,6 +137,7 @@ public class GameEngine {
                 RailroadProperty rr = (RailroadProperty) tile;
                 if (rr.getOwner() != player
                         || rr.isMortgaged()
+                        || rr.isUpgradeBlockedByHaunt()
                         || rr.getUpgradeLevel() >= RailroadProperty.MAX_UPGRADE_LEVEL
                         || !landedOwnedAtArrival
                         || upgradesCountThisVisit >= 1) {
@@ -125,7 +149,7 @@ public class GameEngine {
         }
     }
 
-    public synchronized int getBuyoutTileIndex() {
+    public int getBuyoutTileIndex() {
         synchronized (room) {
             if (getActionPhase() != TurnPhase.AWAITING_DECISION) {
                 return -1;
@@ -147,7 +171,7 @@ public class GameEngine {
         }
     }
 
-    public synchronized TurnPhase getCurrentPhase() {
+    public TurnPhase getCurrentPhase() {
         synchronized (room) {
             if (room.getStatus() == RoomStatus.FINISHED) {
                 return TurnPhase.FINISHED;
@@ -157,7 +181,7 @@ public class GameEngine {
         }
     }
 
-    public synchronized TurnPhase getEffectivePhase() {
+    public TurnPhase getEffectivePhase() {
         synchronized (room) {
             if (room.getStatus() == RoomStatus.FINISHED) {
                 return TurnPhase.FINISHED;
@@ -166,14 +190,19 @@ public class GameEngine {
         }
     }
 
-    public synchronized boolean isBotControlActive() {
+    public boolean isBotControlActive() {
         synchronized (room) {
             return botControlActive;
         }
     }
 
-    public synchronized boolean ensureBotTurnResolved(String roomId, int expectedTurnId) {
+    public boolean ensureBotTurnResolved(String roomId, int expectedTurnId) {
         synchronized (room) {
+            TurnPhase actionPhase = getActionPhase();
+            if (actionPhase == TurnPhase.ORDER_ROLLING
+                    || actionPhase == TurnPhase.AWAITING_GHOST_INTERRUPT) {
+                return false;
+            }
             if (validRoom(roomId)
                     && room.getStatus() == RoomStatus.PLAYING
                     && room.getTurnId() == expectedTurnId
@@ -183,6 +212,69 @@ public class GameEngine {
                 return true;
             }
             return false;
+        }
+    }
+
+    public int getOrderRollRound() {
+        synchronized (room) {
+            return orderRollRound;
+        }
+    }
+
+    public List<String> getActiveOrderRollPlayerIds() {
+        synchronized (room) {
+            return Collections.unmodifiableList(new ArrayList<>(activeOrderRollPlayerIds));
+        }
+    }
+
+    public OrderRollSnapshot getOrderRollSnapshot() {
+        synchronized (room) {
+            if (room.getStatus() != RoomStatus.PLAYING || currentPhase != TurnPhase.ORDER_ROLLING) {
+                return null;
+            }
+            Set<String> activeSet = new LinkedHashSet<>(activeOrderRollPlayerIds);
+            List<OrderRollEntry> entries = new ArrayList<>();
+            for (Player p : room.getPlayers()) {
+                OrderRollRecord rec = orderRollRecords.get(p.getId());
+                boolean tied = activeSet.contains(p.getId());
+                if (rec == null) {
+                    entries.add(new OrderRollEntry(p.getId(), false, 0, 0, 0, 0, 0, false, 0L, tied));
+                } else {
+                    entries.add(new OrderRollEntry(
+                            p.getId(), true, rec.dice1, rec.dice2, rec.bonus, rec.penalty,
+                            rec.finalScore, rec.autoRolled, rec.rolledSeq, tied));
+                }
+            }
+            return new OrderRollSnapshot(
+                    orderRollRound,
+                    ORDER_ROLL_TIMEOUT_SECONDS,
+                    new ArrayList<>(activeOrderRollPlayerIds),
+                    entries
+            );
+        }
+    }
+
+    public GhostInterruptSnapshot getGhostInterruptSnapshot() {
+        synchronized (room) {
+            if (room.getStatus() != RoomStatus.PLAYING
+                    || getActionPhase() != TurnPhase.AWAITING_GHOST_INTERRUPT
+                    || pendingGhostInterrupt == null) {
+                return null;
+            }
+            int total = pendingGhostInterrupt.dice.getTotal();
+            return new GhostInterruptSnapshot(
+                    pendingGhostInterrupt.turnId,
+                    pendingGhostInterrupt.rollerId,
+                    pendingGhostInterrupt.dice.getDice1(),
+                    pendingGhostInterrupt.dice.getDice2(),
+                    total,
+                    pendingGhostInterrupt.fromPosition,
+                    total > 2,
+                    total < 12,
+                    GHOST_INTERRUPT_TIMEOUT_SECONDS,
+                    new ArrayList<>(pendingGhostInterrupt.eligibleGhostIds),
+                    new ArrayList<>(pendingGhostInterrupt.passedGhostIds)
+            );
         }
     }
 
@@ -196,7 +288,7 @@ public class GameEngine {
      * WAITING, PLAYING, FINISHED lấy từ RoomStatus.
      * Các phase còn lại lấy từ TurnPhase.
      */
-    public synchronized String getStateName() {
+    public String getStateName() {
         synchronized (room) {
 
             if (room.getStatus() == RoomStatus.WAITING) {
@@ -254,13 +346,18 @@ public class GameEngine {
      * Bắt đầu ván chơi.
      * Giữ nguyên phương thức ban đầu trong khung.
      */
-    public synchronized boolean startGame() {
-        return startGame(room.getId(), newId()).isSuccess();
+    public boolean startGame() {
+        return startGame(room.getId(), newId(), false).isSuccess();
     }
 
-    // Phương thức bổ sung để kiểm tra roomId và actionId.
-    public synchronized ActionResult startGame(
+    // Phương thức bổ sung để kiểm tra roomId và actionId (mặc định không mở Order Roll để giữ tương thích test cũ).
+    public ActionResult startGame(
             String roomId, String actionId) {
+        return startGame(roomId, actionId, false);
+    }
+
+    public ActionResult startGame(
+            String roomId, String actionId, boolean withOrderRoll) {
 
         synchronized (room) {
 
@@ -300,7 +397,6 @@ public class GameEngine {
             room.setStatus(RoomStatus.PLAYING);
             room.setLastDice(null);
 
-            currentPhase = TurnPhase.AWAITING_ROLL;
             consecutiveDoubles = 0;
             swappedPositionThisTurn = false;
             landedTileIndex = -1;
@@ -308,20 +404,304 @@ public class GameEngine {
             landedOwnedAtArrival = false;
             upgradesCountThisVisit = 0;
             upgradedThisTurn = false;
+            isBonusRoll = false;
+            afkCountedThisTurn = false;
+            lastManipulatedByGhostId = null;
+            pendingGhostInterrupt = null;
             room.setWinOutcome("", "", "");
             clearBotControl();
 
-            emit(
-                    EngineEvent.Type.GAME_STARTED,
-                    room.getCurrentPlayer(),
-                    room.getTurnId(),
-                    Collections.emptyMap()
-            );
+            if (!withOrderRoll) {
+                orderRollRound = 0;
+                activeOrderRollPlayerIds.clear();
+                orderRollBuckets.clear();
+                orderRollRecords.clear();
+                orderRollSeqCounter = 0L;
+                currentPhase = TurnPhase.AWAITING_ROLL;
+
+                emit(
+                        EngineEvent.Type.GAME_STARTED,
+                        room.getCurrentPlayer(),
+                        room.getTurnId(),
+                        Collections.emptyMap()
+                );
+
+                return save(result(true, "START_GAME", actionId,
+                        "OK", "Ván chơi đã bắt đầu.",
+                        null, room.getTurnId()));
+            }
+
+            orderRollRound = 1;
+            orderRollSeqCounter = 0L;
+            orderRollRecords.clear();
+            activeOrderRollPlayerIds = new ArrayList<>();
+            List<String> initialBucket = new ArrayList<>();
+            for (Player p : room.getPlayers()) {
+                activeOrderRollPlayerIds.add(p.getId());
+                initialBucket.add(p.getId());
+            }
+            orderRollBuckets = new ArrayList<>();
+            orderRollBuckets.add(initialBucket);
+            currentPhase = TurnPhase.ORDER_ROLLING;
+
+            Map<String, String> startData = new LinkedHashMap<>();
+            startData.put("round", String.valueOf(orderRollRound));
+            startData.put("timeoutSeconds", String.valueOf(ORDER_ROLL_TIMEOUT_SECONDS));
+            startData.put("activePlayerIds", String.join(",", activeOrderRollPlayerIds));
+            emit(EngineEvent.Type.ORDER_ROLL_STARTED, null, room.getTurnId(), startData);
 
             return save(result(true, "START_GAME", actionId,
-                    "OK", "Ván chơi đã bắt đầu.",
+                    "ORDER_ROLLING", "Bắt đầu tung xúc xắc phân thứ tự lượt.",
                     null, room.getTurnId()));
         }
+    }
+
+    // ================= OPENING ORDER ROLL =================
+
+    public ActionResult submitOrderRoll(
+            String roomId, String playerId, String actionId) {
+        return submitOrderRoll(roomId, playerId, actionId, true);
+    }
+
+    public ActionResult submitOrderRoll(
+            String roomId, String playerId, String actionId, boolean humanAction) {
+        synchronized (room) {
+            ActionResult old = findDuplicate("ORDER_ROLL", roomId, playerId, orderRollRound, actionId);
+            if (old != null) {
+                return old;
+            }
+            if (!validActionId(actionId)) {
+                return result(false, "ORDER_ROLL", actionId,
+                        "INVALID_ACTION_ID", "actionId không hợp lệ.",
+                        playerId, room.getTurnId());
+            }
+            if (!validRoom(roomId)) {
+                return save(result(false, "ORDER_ROLL", actionId,
+                        "INVALID_ROOM", "roomId không hợp lệ.",
+                        playerId, room.getTurnId()));
+            }
+            if (room.getStatus() != RoomStatus.PLAYING || currentPhase != TurnPhase.ORDER_ROLLING) {
+                return save(result(false, "ORDER_ROLL", actionId,
+                        "INVALID_PHASE", "Không ở giai đoạn tung xúc xắc thứ tự.",
+                        playerId, room.getTurnId()));
+            }
+            Player player = findPlayerById(playerId);
+            if (player == null) {
+                return save(result(false, "ORDER_ROLL", actionId,
+                        "INVALID_PLAYER", "Không tìm thấy người chơi.",
+                        playerId, room.getTurnId()));
+            }
+            if (!activeOrderRollPlayerIds.contains(playerId)) {
+                return save(result(false, "ORDER_ROLL", actionId,
+                        "NOT_IN_ACTIVE_ORDER_ROLL", "Bạn không cần tung ở vòng này.",
+                        playerId, room.getTurnId()));
+            }
+            if (orderRollRecords.containsKey(playerId)) {
+                return save(result(false, "ORDER_ROLL", actionId,
+                        "ALREADY_ROLLED", "Bạn đã tung xúc xắc thứ tự ở vòng này.",
+                        playerId, room.getTurnId()));
+            }
+            if (humanAction && !player.isBot()) {
+                player.resetConsecutiveAfkTurns();
+            }
+
+            Dice dice = new Dice();
+            dice.roll();
+            int d1 = dice.getDice1();
+            int d2 = dice.getDice2();
+            int bonus = (d1 == d2) ? 10 : 0;
+            int finalScore = d1 + d2 + bonus;
+            long seq = ++orderRollSeqCounter;
+
+            OrderRollRecord record = new OrderRollRecord(playerId, d1, d2, bonus, 0, finalScore, false, seq);
+            orderRollRecords.put(playerId, record);
+
+            emitOrderRollSubmitted(player, record);
+
+            if (allActiveOrderRollersSubmitted()) {
+                finalizeOrderRollRound();
+            }
+
+            return save(result(true, "ORDER_ROLL", actionId,
+                    "OK", "Đã tung xúc xắc chọn thứ tự.",
+                    playerId, room.getTurnId()));
+        }
+    }
+
+    public ActionResult resolveOrderRollTimeout(String roomId, int roundNumber) {
+        synchronized (room) {
+            if (!validRoom(roomId)) {
+                return result(false, "ORDER_ROLL_TIMEOUT", newId(),
+                        "INVALID_ROOM", "roomId không hợp lệ.",
+                        null, room.getTurnId());
+            }
+            if (room.getStatus() != RoomStatus.PLAYING || currentPhase != TurnPhase.ORDER_ROLLING) {
+                return result(false, "ORDER_ROLL_TIMEOUT", newId(),
+                        "INVALID_PHASE", "Không ở giai đoạn tung xúc xắc thứ tự.",
+                        null, room.getTurnId());
+            }
+            if (orderRollRound != roundNumber) {
+                return result(false, "ORDER_ROLL_TIMEOUT", newId(),
+                        "STALE_ROUND", "Vòng tung thứ tự đã chuyển sang vòng khác.",
+                        null, room.getTurnId());
+            }
+
+            for (String pid : activeOrderRollPlayerIds) {
+                if (orderRollRecords.containsKey(pid)) {
+                    continue;
+                }
+                Player p = findPlayerById(pid);
+                int bestBase = Integer.MIN_VALUE;
+                int bestD1 = 1;
+                int bestD2 = 1;
+                int bestBonus = 0;
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    Dice d = new Dice();
+                    d.roll();
+                    int d1 = d.getDice1();
+                    int d2 = d.getDice2();
+                    int bonus = (d1 == d2) ? 10 : 0;
+                    int score = d1 + d2 + bonus;
+                    if (score > bestBase) {
+                        bestBase = score;
+                        bestD1 = d1;
+                        bestD2 = d2;
+                        bestBonus = bonus;
+                    }
+                }
+                int finalScore = bestBase - 10;
+                long seq = ++orderRollSeqCounter;
+                OrderRollRecord rec = new OrderRollRecord(pid, bestD1, bestD2, bestBonus, -10, finalScore, true, seq);
+                orderRollRecords.put(pid, rec);
+                emitOrderRollSubmitted(p, rec);
+            }
+
+            finalizeOrderRollRound();
+            return result(true, "ORDER_ROLL_TIMEOUT", newId(),
+                    "OK", "Đã xử lý hết giờ tung xúc xắc thứ tự.",
+                    null, room.getTurnId());
+        }
+    }
+
+    private boolean allActiveOrderRollersSubmitted() {
+        for (String pid : activeOrderRollPlayerIds) {
+            if (!orderRollRecords.containsKey(pid)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void emitOrderRollSubmitted(Player player, OrderRollRecord rec) {
+        Map<String, String> data = new LinkedHashMap<>();
+        data.put("playerId", rec.playerId);
+        data.put("round", String.valueOf(orderRollRound));
+        data.put("dice1", String.valueOf(rec.dice1));
+        data.put("dice2", String.valueOf(rec.dice2));
+        data.put("bonus", String.valueOf(rec.bonus));
+        data.put("penalty", String.valueOf(rec.penalty));
+        data.put("finalScore", String.valueOf(rec.finalScore));
+        data.put("autoRolled", String.valueOf(rec.autoRolled));
+        data.put("rolledSeq", String.valueOf(rec.rolledSeq));
+        data.put("isDouble", String.valueOf(rec.dice1 == rec.dice2));
+        emit(EngineEvent.Type.ORDER_ROLL_SUBMITTED, player, room.getTurnId(), data);
+    }
+
+    private void finalizeOrderRollRound() {
+        List<List<String>> nextBuckets = new ArrayList<>();
+        for (List<String> bucket : orderRollBuckets) {
+            if (bucket.size() <= 1) {
+                nextBuckets.add(bucket);
+                continue;
+            }
+            List<String> sorted = new ArrayList<>(bucket);
+            sorted.sort((idA, idB) -> {
+                OrderRollRecord a = orderRollRecords.get(idA);
+                OrderRollRecord b = orderRollRecords.get(idB);
+                int scoreCmp = Integer.compare(b.finalScore, a.finalScore);
+                if (scoreCmp != 0) {
+                    return scoreCmp;
+                }
+                int autoCmp = Boolean.compare(a.autoRolled, b.autoRolled);
+                if (autoCmp != 0) {
+                    return autoCmp;
+                }
+                if (!a.autoRolled) {
+                    return Long.compare(a.rolledSeq, b.rolledSeq);
+                }
+                return 0;
+            });
+
+            List<String> currentGroup = new ArrayList<>();
+            OrderRollRecord prevRec = null;
+            for (String pid : sorted) {
+                OrderRollRecord rec = orderRollRecords.get(pid);
+                if (prevRec != null
+                        && prevRec.finalScore == rec.finalScore
+                        && prevRec.autoRolled
+                        && rec.autoRolled) {
+                    currentGroup.add(pid);
+                } else {
+                    if (!currentGroup.isEmpty()) {
+                        nextBuckets.add(currentGroup);
+                    }
+                    currentGroup = new ArrayList<>();
+                    currentGroup.add(pid);
+                }
+                prevRec = rec;
+            }
+            if (!currentGroup.isEmpty()) {
+                nextBuckets.add(currentGroup);
+            }
+        }
+
+        orderRollBuckets = nextBuckets;
+        List<String> tiedPlayers = new ArrayList<>();
+        for (List<String> bucket : orderRollBuckets) {
+            if (bucket.size() > 1) {
+                tiedPlayers.addAll(bucket);
+            }
+        }
+
+        if (!tiedPlayers.isEmpty()) {
+            orderRollRound++;
+            activeOrderRollPlayerIds = tiedPlayers;
+            for (String pid : tiedPlayers) {
+                orderRollRecords.remove(pid);
+            }
+            Map<String, String> tbData = new LinkedHashMap<>();
+            tbData.put("round", String.valueOf(orderRollRound));
+            tbData.put("timeoutSeconds", String.valueOf(ORDER_ROLL_TIMEOUT_SECONDS));
+            tbData.put("tiedPlayerIds", String.join(",", tiedPlayers));
+            emit(EngineEvent.Type.ORDER_ROLL_TIEBREAKER, null, room.getTurnId(), tbData);
+            return;
+        }
+
+        List<Player> finalOrder = new ArrayList<>();
+        List<String> orderedIds = new ArrayList<>();
+        for (List<String> bucket : orderRollBuckets) {
+            for (String pid : bucket) {
+                Player p = findPlayerById(pid);
+                if (p != null) {
+                    finalOrder.add(p);
+                    orderedIds.add(pid);
+                }
+            }
+        }
+        room.reorderPlayers(finalOrder);
+        activeOrderRollPlayerIds.clear();
+        currentPhase = TurnPhase.AWAITING_ROLL;
+
+        Map<String, String> doneData = new LinkedHashMap<>();
+        doneData.put("round", String.valueOf(orderRollRound));
+        doneData.put("order", String.join(",", orderedIds));
+        doneData.put("firstPlayerId", finalOrder.isEmpty() ? "" : finalOrder.get(0).getId());
+        emit(
+                EngineEvent.Type.ORDER_ROLL_COMPLETED,
+                finalOrder.isEmpty() ? null : finalOrder.get(0),
+                room.getTurnId(),
+                doneData
+        );
     }
 
     // ================= ROLL DICE =================
@@ -330,7 +710,7 @@ public class GameEngine {
      * Gieo xúc xắc.
      * Giữ nguyên phương thức ban đầu trong khung.
      */
-    public synchronized boolean rollDice(String playerId, int turnId) {
+    public boolean rollDice(String playerId, int turnId) {
 
         return rollDiceInternal(
                 room.getId(),
@@ -346,7 +726,7 @@ public class GameEngine {
      * Dùng cho command từ server để chống duplicate
      * và cho phép người chơi giành lại quyền từ Bot.
      */
-    public synchronized ActionResult rollDice(
+    public ActionResult rollDice(
             String roomId,
             String playerId,
             int turnId,
@@ -398,8 +778,7 @@ public class GameEngine {
                         playerId, turnId));
             }
 
-            if (player.getStatus() != PlayerStatus.ACTIVE
-                    && player.getStatus() != PlayerStatus.IN_JAIL) {
+            if (!player.isLiving() && !player.isGhost()) {
                 return save(result(false, "ROLL_DICE", actionId,
                         "PLAYER_NOT_ACTIVE",
                         "Người chơi không thể tung xúc xắc ở trạng thái hiện tại.",
@@ -408,6 +787,11 @@ public class GameEngine {
 
             if (humanAction) {
                 reclaimHumanControl(player, turnId);
+                player.resetConsecutiveAfkTurns();
+            }
+
+            if (player.isGhost()) {
+                return save(performGhostRoll(player, playerId, turnId, actionId));
             }
 
             return save(performRoll(
@@ -416,8 +800,69 @@ public class GameEngine {
         }
     }
 
+    private ActionResult performGhostRoll(
+            Player ghost,
+            String playerId,
+            int turnId,
+            String actionId) {
+        Dice dice = new Dice();
+        dice.roll();
+        room.setLastDice(dice);
+
+        int fromPosition = ghost.getPosition();
+        int total = dice.getTotal();
+        ghost.moveGhost(total);
+        int newPosition = ghost.getPosition();
+
+        Map<String, String> diceData = new LinkedHashMap<>();
+        diceData.put("isGhost", "true");
+        diceData.put("bot", String.valueOf(ghost.isBot()));
+        diceData.put("dice1", String.valueOf(dice.getDice1()));
+        diceData.put("dice2", String.valueOf(dice.getDice2()));
+        diceData.put("total", String.valueOf(total));
+        diceData.put("fromPosition", String.valueOf(fromPosition));
+        diceData.put("fromTileName", tileName(fromPosition));
+        diceData.put("newPosition", String.valueOf(newPosition));
+        diceData.put("toTileName", tileName(newPosition));
+        diceData.put("finalPosition", String.valueOf(newPosition));
+        diceData.put("finalTileName", tileName(newPosition));
+        emit(EngineEvent.Type.DICE_ROLLED, ghost, turnId, diceData);
+
+        String nemesisId = ghost.getNemesisId();
+        PropertyTile.HauntEffect effect = ghost.getGhostCursePreference();
+        for (int step = 1; step <= total; step++) {
+            int tileIdx = (fromPosition + step) % 40;
+            Tile t = room.getBoard().getTile(tileIdx);
+            if (t instanceof PropertyTile) {
+                PropertyTile prop = (PropertyTile) t;
+                Player owner = prop.getOwner();
+                if (owner != null && owner != ghost && owner.isLiving()) {
+                    boolean matchesTarget = (nemesisId == null || nemesisId.isBlank())
+                            || nemesisId.equals(owner.getId());
+                    if (matchesTarget) {
+                        prop.haunt(ghost.getId(), effect, 2);
+                        owner.setLastHauntedByGhostId(ghost.getId());
+                        Map<String, String> hauntData = new LinkedHashMap<>();
+                        hauntData.put("ghostId", ghost.getId());
+                        hauntData.put("tileIndex", String.valueOf(prop.getIndex()));
+                        hauntData.put("tileName", prop.getName());
+                        hauntData.put("ownerId", owner.getId());
+                        hauntData.put("effect", effect.name());
+                        hauntData.put("turns", "2");
+                        emit(EngineEvent.Type.TILE_HAUNTED, ghost, turnId, hauntData);
+                    }
+                }
+            }
+        }
+
+        advanceTurn(ghost, turnId);
+        return result(true, "ROLL_DICE", actionId,
+                "GHOST_MOVED", "Bóng ma đã di chuyển và gieo lời nguyền.",
+                playerId, turnId);
+    }
+
     /**
-     * Tạo xúc xắc từ server, di chuyển và gọi tile action.
+     * Tạo xúc xắc từ server, mở Ghost Interrupt nếu có Bóng ma đủ Oán hận, hoặc di chuyển luôn.
      */
     private ActionResult performRoll(
             Player player,
@@ -425,6 +870,7 @@ public class GameEngine {
             int turnId,
             String actionId) {
 
+        lastManipulatedByGhostId = null;
         boolean wasInJail = player.getStatus() == PlayerStatus.IN_JAIL;
 
         Dice dice = new Dice();
@@ -439,27 +885,95 @@ public class GameEngine {
         room.setLastDice(dice);
 
         int fromPosition = player.getPosition();
+        boolean stayingInJail = wasInJail && !dice.isDouble() && player.getTurnsInJail() < 2;
+        boolean threeDoublesToJail = !wasInJail && (consecutiveDoubles + (dice.isDouble() ? 1 : 0)) >= 3;
+
+        PendingGhostInterrupt pending = new PendingGhostInterrupt(
+                turnId, playerId, actionId, wasInJail, dice, fromPosition
+        );
+
+        if (!stayingInJail && !threeDoublesToJail) {
+            List<String> eligibleGhostIds = findEligibleGhostIds();
+            if (!eligibleGhostIds.isEmpty()) {
+                pending.eligibleGhostIds.addAll(eligibleGhostIds);
+                pendingGhostInterrupt = pending;
+                setActionPhase(TurnPhase.AWAITING_GHOST_INTERRUPT);
+
+                Map<String, String> intData = new LinkedHashMap<>();
+                intData.put("rollerId", playerId);
+                intData.put("dice1", String.valueOf(dice.getDice1()));
+                intData.put("dice2", String.valueOf(dice.getDice2()));
+                intData.put("total", String.valueOf(dice.getTotal()));
+                intData.put("fromPosition", String.valueOf(fromPosition));
+                intData.put("eligibleGhostIds", String.join(",", eligibleGhostIds));
+                intData.put("timeoutSeconds", String.valueOf(GHOST_INTERRUPT_TIMEOUT_SECONDS));
+                intData.put("canDecrease", String.valueOf(dice.getTotal() > 2));
+                intData.put("canIncrease", String.valueOf(dice.getTotal() < 12));
+                emit(EngineEvent.Type.GHOST_INTERRUPT_OPENED, player, turnId, intData);
+
+                return result(true, "ROLL_DICE", actionId,
+                        "AWAITING_GHOST_INTERRUPT",
+                        "Đang chờ Bóng ma quyết định can thiệp xúc xắc.",
+                        playerId, turnId);
+            }
+        }
+
+        return completeLivingPlayerRoll(pending, "ROLL_DICE", actionId);
+    }
+
+    private List<String> findEligibleGhostIds() {
+        List<String> ids = new ArrayList<>();
+        for (Player p : room.getPlayers()) {
+            if (p.isGhost() && p.getGrudgePoints() >= Player.GHOST_NUDGE_COST) {
+                ids.add(p.getId());
+            }
+        }
+        return ids;
+    }
+
+    private ActionResult completeLivingPlayerRoll(
+            PendingGhostInterrupt pending,
+            String resultActionType,
+            String resultActionId) {
+
+        Player player = findPlayerById(pending.rollerId);
+        if (player == null) {
+            return result(false, resultActionType, resultActionId,
+                    "INVALID_PLAYER", "Không tìm thấy người chơi.",
+                    pending.rollerId, pending.turnId);
+        }
+
+        String playerId = pending.rollerId;
+        int turnId = pending.turnId;
+        boolean wasInJail = pending.wasInJail;
+        Dice dice = pending.dice;
+        int fromPosition = pending.fromPosition;
+
         int predictedNewPos;
+        int predictedFinalPos;
         if (wasInJail) {
             boolean willEscape = dice.isDouble() || player.getTurnsInJail() >= 2;
             predictedNewPos = willEscape ? ((fromPosition + dice.getTotal()) % 40) : fromPosition;
+            predictedFinalPos = willEscape ? predictFinalPosition(predictedNewPos) : fromPosition;
         } else {
             boolean threeDoubles = (consecutiveDoubles + (dice.isDouble() ? 1 : 0)) >= 3;
             predictedNewPos = threeDoubles ? 10 : ((fromPosition + dice.getTotal()) % 40);
+            predictedFinalPos = threeDoubles ? 10 : predictFinalPosition(predictedNewPos);
         }
 
-        emit(
-                EngineEvent.Type.DICE_ROLLED,
-                player,
-                turnId,
-                Map.of(
-                        "dice1", String.valueOf(dice.getDice1()),
-                        "dice2", String.valueOf(dice.getDice2()),
-                        "total", String.valueOf(dice.getTotal()),
-                        "fromPosition", String.valueOf(fromPosition),
-                        "newPosition", String.valueOf(predictedNewPos)
-                )
-        );
+        Map<String, String> diceData = new LinkedHashMap<>();
+        diceData.put("isGhost", "false");
+        diceData.put("bot", String.valueOf(player.isBot()));
+        diceData.put("dice1", String.valueOf(dice.getDice1()));
+        diceData.put("dice2", String.valueOf(dice.getDice2()));
+        diceData.put("total", String.valueOf(dice.getTotal()));
+        diceData.put("fromPosition", String.valueOf(fromPosition));
+        diceData.put("fromTileName", tileName(fromPosition));
+        diceData.put("newPosition", String.valueOf(predictedNewPos));
+        diceData.put("toTileName", tileName(predictedNewPos));
+        diceData.put("finalPosition", String.valueOf(predictedFinalPos));
+        diceData.put("finalTileName", tileName(predictedFinalPos));
+        emit(EngineEvent.Type.DICE_ROLLED, player, turnId, diceData);
 
         if (wasInJail) {
             consecutiveDoubles = 0;
@@ -474,22 +988,35 @@ public class GameEngine {
                 if (player.hasPendingDebt()) {
                     setActionPhase(TurnPhase.AWAITING_DEBT_SETTLEMENT);
                     emitDebtPending(player, turnId);
-                    return result(true, "ROLL_DICE", actionId,
+                    return result(true, resultActionType, resultActionId,
                             "DEBT_PENDING", "Người chơi cần bán tài sản để trả nợ.",
+                            playerId, turnId);
+                }
+                if (player.isInsolvent()) {
+                    resolveInsolvency(player, player.getPendingBankruptcyCreditor(), turnId);
+                    if (checkGameFinished()) {
+                        return result(true, resultActionType, resultActionId,
+                                "GAME_FINISHED", "Ván chơi đã kết thúc.",
+                                playerId, turnId);
+                    }
+                    advanceTurn(player, turnId);
+                    return result(true, resultActionType, resultActionId,
+                            "BANKRUPT", "Người chơi đã phá sản.",
                             playerId, turnId);
                 }
                 if (player.getStatus() != PlayerStatus.ACTIVE) {
                     if (player.getStatus() == PlayerStatus.BANKRUPT) {
-                        emit(EngineEvent.Type.PLAYER_BANKRUPT, player, turnId, Map.of("creditorId", ""));
+                        emit(EngineEvent.Type.PLAYER_BANKRUPT, player, turnId,
+                                Map.of("creditorId", "", "becameGhost", "false", "nemesisId", ""));
                     }
                     if (checkGameFinished()) {
-                        return result(true, "ROLL_DICE", actionId,
+                        return result(true, resultActionType, resultActionId,
                                 "GAME_FINISHED", "Ván chơi đã kết thúc.",
                                 playerId, turnId);
                     }
                     boolean bankrupt = player.getStatus() == PlayerStatus.BANKRUPT;
                     advanceTurn(player, turnId);
-                    return result(true, "ROLL_DICE", actionId,
+                    return result(true, resultActionType, resultActionId,
                             bankrupt ? "BANKRUPT" : "JAIL_STAY",
                             bankrupt ? "Người chơi đã phá sản." : "Không tung được đôi, tiếp tục ở tù.",
                             playerId, turnId);
@@ -517,7 +1044,7 @@ public class GameEngine {
 
                 advanceTurn(player, turnId);
 
-                return result(true, "ROLL_DICE", actionId,
+                return result(true, resultActionType, resultActionId,
                         "THREE_DOUBLES",
                         "Gieo đôi ba lần, người chơi vào tù.",
                         playerId, turnId);
@@ -588,7 +1115,7 @@ public class GameEngine {
                 // Không gieo lại xúc xắc vì người chơi đã di chuyển.
                 setActionPhase(TurnPhase.AWAITING_DECISION);
 
-                return result(false, "ROLL_DICE", actionId,
+                return result(false, resultActionType, resultActionId,
                         "TILE_ACTION_ERROR",
                         "Không thể xử lý hành động của ô cờ.",
                         playerId, turnId);
@@ -598,13 +1125,26 @@ public class GameEngine {
         if (player.hasPendingDebt()) {
             setActionPhase(TurnPhase.AWAITING_DEBT_SETTLEMENT);
             emitDebtPending(player, turnId);
-            return result(true, "ROLL_DICE", actionId,
+            return result(true, resultActionType, resultActionId,
                     "DEBT_PENDING", "Người chơi cần bán tài sản để trả nợ.",
                     playerId, turnId);
         }
 
+        if (player.isInsolvent()) {
+            resolveInsolvency(player, player.getPendingBankruptcyCreditor(), turnId);
+            if (checkGameFinished()) {
+                return result(true, resultActionType, resultActionId,
+                        "GAME_FINISHED", "Ván chơi đã kết thúc.",
+                        playerId, turnId);
+            }
+            advanceTurn(player, turnId);
+            return result(true, resultActionType, resultActionId,
+                    "BANKRUPT", "Người chơi đã phá sản.",
+                    playerId, turnId);
+        }
+
         if (checkGameFinished()) {
-            return result(true, "ROLL_DICE", actionId,
+            return result(true, resultActionType, resultActionId,
                     "GAME_FINISHED", "Ván chơi đã kết thúc.",
                     playerId, turnId);
         }
@@ -615,19 +1155,255 @@ public class GameEngine {
             if (tile instanceof PropertyTile && ((PropertyTile) tile).getOwner() != null) {
                 creditorId = ((PropertyTile) tile).getOwner().getId();
             }
-            emit(EngineEvent.Type.PLAYER_BANKRUPT, player, turnId, Map.of("creditorId", creditorId));
+            emit(EngineEvent.Type.PLAYER_BANKRUPT, player, turnId,
+                    Map.of("creditorId", creditorId, "becameGhost", "false", "nemesisId", ""));
             advanceTurn(player, turnId);
 
-            return result(true, "ROLL_DICE", actionId,
+            return result(true, resultActionType, resultActionId,
                     "BANKRUPT", "Người chơi đã phá sản.",
                     playerId, turnId);
         }
 
         setActionPhase(TurnPhase.AWAITING_DECISION);
 
-        return result(true, "ROLL_DICE", actionId,
+        return result(true, resultActionType, resultActionId,
                 "OK", "Đã gieo xúc xắc và xử lý ô cờ.",
                 playerId, turnId);
+    }
+
+    // ================= GHOST MODE ACTIONS =================
+
+    public ActionResult selectGhostCurse(
+            String roomId, String playerId, PropertyTile.HauntEffect effect, String actionId) {
+        return selectGhostCurse(roomId, playerId, effect, actionId, true);
+    }
+
+    public ActionResult selectGhostCurse(
+            String roomId, String playerId, PropertyTile.HauntEffect effect, String actionId, boolean humanAction) {
+        synchronized (room) {
+            int turnId = room.getTurnId();
+            ActionResult old = findDuplicate("SELECT_GHOST_CURSE", roomId, playerId, turnId, actionId);
+            if (old != null) {
+                return old;
+            }
+            if (!validActionId(actionId)) {
+                return result(false, "SELECT_GHOST_CURSE", actionId,
+                        "INVALID_ACTION_ID", "actionId không hợp lệ.",
+                        playerId, turnId);
+            }
+            if (!validRoom(roomId)) {
+                return save(result(false, "SELECT_GHOST_CURSE", actionId,
+                        "INVALID_ROOM", "roomId không hợp lệ.",
+                        playerId, turnId));
+            }
+            if (room.getStatus() != RoomStatus.PLAYING || currentPhase == TurnPhase.ORDER_ROLLING) {
+                return save(result(false, "SELECT_GHOST_CURSE", actionId,
+                        "INVALID_PHASE", "Không thể chọn lời nguyền lúc này.",
+                        playerId, turnId));
+            }
+            Player ghost = findPlayerById(playerId);
+            if (ghost == null || !ghost.isGhost()) {
+                return save(result(false, "SELECT_GHOST_CURSE", actionId,
+                        "PLAYER_NOT_GHOST", "Chỉ Bóng ma mới có thể chọn lời nguyền.",
+                        playerId, turnId));
+            }
+            if (effect != PropertyTile.HauntEffect.RENT_HALVED && effect != PropertyTile.HauntEffect.NO_UPGRADE) {
+                return save(result(false, "SELECT_GHOST_CURSE", actionId,
+                        "INVALID_CURSE_EFFECT", "Hiệu ứng lời nguyền không hợp lệ.",
+                        playerId, turnId));
+            }
+            if (humanAction && !ghost.isBot()) {
+                ghost.resetConsecutiveAfkTurns();
+            }
+
+            ghost.setGhostCursePreference(effect);
+            emit(EngineEvent.Type.GHOST_CURSE_SELECTED, ghost, turnId,
+                    Map.of("ghostId", ghost.getId(), "effect", effect.name()));
+
+            return save(result(true, "SELECT_GHOST_CURSE", actionId,
+                    "OK", "Đã cập nhật lời nguyền Bóng ma.",
+                    playerId, turnId));
+        }
+    }
+
+    public ActionResult ghostNudgeDice(
+            String roomId, String ghostId, int turnId, int delta, String actionId) {
+        return ghostNudgeDice(roomId, ghostId, turnId, delta, actionId, true);
+    }
+
+    public ActionResult ghostNudgeDice(
+            String roomId, String ghostId, int turnId, int delta, String actionId, boolean humanAction) {
+        synchronized (room) {
+            ActionResult old = findDuplicate("GHOST_NUDGE_DICE", roomId, ghostId, turnId, actionId);
+            if (old != null) {
+                return old;
+            }
+            if (!validActionId(actionId)) {
+                return result(false, "GHOST_NUDGE_DICE", actionId,
+                        "INVALID_ACTION_ID", "actionId không hợp lệ.",
+                        ghostId, turnId);
+            }
+            if (!validRoom(roomId)) {
+                return save(result(false, "GHOST_NUDGE_DICE", actionId,
+                        "INVALID_ROOM", "roomId không hợp lệ.",
+                        ghostId, turnId));
+            }
+            if (room.getStatus() != RoomStatus.PLAYING) {
+                return save(result(false, "GHOST_NUDGE_DICE", actionId,
+                        "ROOM_NOT_PLAYING", "Phòng chưa bắt đầu hoặc đã kết thúc.",
+                        ghostId, turnId));
+            }
+            if (room.getTurnId() != turnId) {
+                return save(result(false, "GHOST_NUDGE_DICE", actionId,
+                        "STALE_TURN", "turnId đã cũ.",
+                        ghostId, turnId));
+            }
+            if (getActionPhase() != TurnPhase.AWAITING_GHOST_INTERRUPT || pendingGhostInterrupt == null) {
+                return save(result(false, "GHOST_NUDGE_DICE", actionId,
+                        "INVALID_PHASE", "Không ở giai đoạn Bóng ma can thiệp xúc xắc.",
+                        ghostId, turnId));
+            }
+            Player ghost = findPlayerById(ghostId);
+            if (ghost == null || !ghost.isGhost()) {
+                return save(result(false, "GHOST_NUDGE_DICE", actionId,
+                        "PLAYER_NOT_GHOST", "Chỉ Bóng ma mới có thể can thiệp xúc xắc.",
+                        ghostId, turnId));
+            }
+            if (!pendingGhostInterrupt.eligibleGhostIds.contains(ghostId)) {
+                return save(result(false, "GHOST_NUDGE_DICE", actionId,
+                        "NOT_ELIGIBLE_GHOST", "Bóng ma này không đủ điều kiện can thiệp lượt này.",
+                        ghostId, turnId));
+            }
+            if (delta != 1 && delta != -1) {
+                return save(result(false, "GHOST_NUDGE_DICE", actionId,
+                        "INVALID_DELTA", "Chỉ được phép điều chỉnh xúc xắc +1 hoặc -1.",
+                        ghostId, turnId));
+            }
+            if (ghost.getGrudgePoints() < Player.GHOST_NUDGE_COST) {
+                return save(result(false, "GHOST_NUDGE_DICE", actionId,
+                        "NOT_ENOUGH_GRUDGE", "Không đủ điểm Oán hận (cần " + Player.GHOST_NUDGE_COST + ").",
+                        ghostId, turnId));
+            }
+
+            int oldTotal = pendingGhostInterrupt.dice.getTotal();
+            if ((oldTotal >= 12 && delta == 1) || (oldTotal <= 2 && delta == -1)) {
+                return save(result(false, "GHOST_NUDGE_DICE", actionId,
+                        "DICE_LIMIT_REACHED", "Tổng xúc xắc đã chạm giới hạn 2 hoặc 12.",
+                        ghostId, turnId));
+            }
+
+            if (!pendingGhostInterrupt.dice.adjustByDelta(delta)) {
+                return save(result(false, "GHOST_NUDGE_DICE", actionId,
+                        "DICE_LIMIT_REACHED", "Không thể điều chỉnh xúc xắc vượt giới hạn.",
+                        ghostId, turnId));
+            }
+
+            ghost.deductGrudgePoints(Player.GHOST_NUDGE_COST);
+            if (humanAction && !ghost.isBot()) {
+                ghost.resetConsecutiveAfkTurns();
+            }
+            lastManipulatedByGhostId = ghostId;
+
+            PendingGhostInterrupt pending = pendingGhostInterrupt;
+            pendingGhostInterrupt = null;
+
+            Map<String, String> manipData = new LinkedHashMap<>();
+            manipData.put("ghostId", ghostId);
+            manipData.put("rollerId", pending.rollerId);
+            manipData.put("delta", String.valueOf(delta));
+            manipData.put("oldTotal", String.valueOf(oldTotal));
+            manipData.put("newTotal", String.valueOf(pending.dice.getTotal()));
+            manipData.put("dice1", String.valueOf(pending.dice.getDice1()));
+            manipData.put("dice2", String.valueOf(pending.dice.getDice2()));
+            manipData.put("grudgeRemaining", String.valueOf(ghost.getGrudgePoints()));
+            emit(EngineEvent.Type.GHOST_DICE_MANIPULATED, ghost, turnId, manipData);
+
+            completeLivingPlayerRoll(pending, "ROLL_DICE", pending.actionId);
+
+            return save(result(true, "GHOST_NUDGE_DICE", actionId,
+                    "OK", "Bóng ma đã điều chỉnh xúc xắc.",
+                    ghostId, turnId));
+        }
+    }
+
+    public ActionResult ghostPassInterrupt(
+            String roomId, String ghostId, int turnId, String actionId) {
+        return ghostPassInterrupt(roomId, ghostId, turnId, actionId, true);
+    }
+
+    public ActionResult ghostPassInterrupt(
+            String roomId, String ghostId, int turnId, String actionId, boolean humanAction) {
+        synchronized (room) {
+            ActionResult old = findDuplicate("GHOST_PASS_INTERRUPT", roomId, ghostId, turnId, actionId);
+            if (old != null) {
+                return old;
+            }
+            if (!validActionId(actionId)) {
+                return result(false, "GHOST_PASS_INTERRUPT", actionId,
+                        "INVALID_ACTION_ID", "actionId không hợp lệ.",
+                        ghostId, turnId);
+            }
+            if (!validRoom(roomId)) {
+                return save(result(false, "GHOST_PASS_INTERRUPT", actionId,
+                        "INVALID_ROOM", "roomId không hợp lệ.",
+                        ghostId, turnId));
+            }
+            if (room.getStatus() != RoomStatus.PLAYING || room.getTurnId() != turnId) {
+                return save(result(false, "GHOST_PASS_INTERRUPT", actionId,
+                        "STALE_TURN", "Lượt chơi không hợp lệ.",
+                        ghostId, turnId));
+            }
+            if (getActionPhase() != TurnPhase.AWAITING_GHOST_INTERRUPT || pendingGhostInterrupt == null) {
+                return save(result(false, "GHOST_PASS_INTERRUPT", actionId,
+                        "INVALID_PHASE", "Không ở giai đoạn Bóng ma can thiệp.",
+                        ghostId, turnId));
+            }
+            Player ghost = findPlayerById(ghostId);
+            if (ghost == null || !ghost.isGhost() || !pendingGhostInterrupt.eligibleGhostIds.contains(ghostId)) {
+                return save(result(false, "GHOST_PASS_INTERRUPT", actionId,
+                        "NOT_ELIGIBLE_GHOST", "Bóng ma không nằm trong danh sách can thiệp.",
+                        ghostId, turnId));
+            }
+
+            if (humanAction && !ghost.isBot()) {
+                ghost.resetConsecutiveAfkTurns();
+            }
+
+            pendingGhostInterrupt.passedGhostIds.add(ghostId);
+            if (pendingGhostInterrupt.passedGhostIds.containsAll(pendingGhostInterrupt.eligibleGhostIds)) {
+                PendingGhostInterrupt pending = pendingGhostInterrupt;
+                pendingGhostInterrupt = null;
+                completeLivingPlayerRoll(pending, "ROLL_DICE", pending.actionId);
+            }
+
+            return save(result(true, "GHOST_PASS_INTERRUPT", actionId,
+                    "OK", "Bóng ma đã bỏ qua can thiệp.",
+                    ghostId, turnId));
+        }
+    }
+
+    public ActionResult resolveGhostInterruptTimeout(String roomId, int turnId) {
+        synchronized (room) {
+            if (!validRoom(roomId)) {
+                return result(false, "GHOST_INTERRUPT_TIMEOUT", newId(),
+                        "INVALID_ROOM", "roomId không hợp lệ.",
+                        null, turnId);
+            }
+            if (room.getStatus() != RoomStatus.PLAYING
+                    || room.getTurnId() != turnId
+                    || getActionPhase() != TurnPhase.AWAITING_GHOST_INTERRUPT
+                    || pendingGhostInterrupt == null) {
+                return result(false, "GHOST_INTERRUPT_TIMEOUT", newId(),
+                        "INVALID_PHASE", "Không còn cửa sổ can thiệp Bóng ma.",
+                        null, turnId);
+            }
+            PendingGhostInterrupt pending = pendingGhostInterrupt;
+            pendingGhostInterrupt = null;
+            completeLivingPlayerRoll(pending, "ROLL_DICE", pending.actionId);
+            return result(true, "GHOST_INTERRUPT_TIMEOUT", newId(),
+                    "OK", "Hết thời gian can thiệp của Bóng ma.",
+                    pending.rollerId, turnId);
+        }
     }
 
     // ================= BUY PROPERTY =================
@@ -636,7 +1412,7 @@ public class GameEngine {
      * Phương thức mua tài sản.
      * BotController sử dụng phương thức này.
      */
-    public synchronized boolean buyProperty(
+    public boolean buyProperty(
             String playerId, int turnId) {
 
         return buyPropertyInternal(
@@ -644,7 +1420,7 @@ public class GameEngine {
         ).isSuccess();
     }
 
-    public synchronized ActionResult buyProperty(
+    public ActionResult buyProperty(
             String roomId, String playerId,
             int turnId, String actionId) {
 
@@ -700,6 +1476,7 @@ public class GameEngine {
 
             if (humanAction) {
                 reclaimHumanControl(player, turnId);
+                player.resetConsecutiveAfkTurns();
             }
 
             Tile tile = room.getBoard().getTile(player.getPosition());
@@ -737,13 +1514,13 @@ public class GameEngine {
 
     // ================= BUYOUT PROPERTY =================
 
-    public synchronized boolean buyoutProperty(String playerId, int turnId) {
+    public boolean buyoutProperty(String playerId, int turnId) {
         return buyoutPropertyInternal(
                 room.getId(), playerId, turnId, newId(), false
         ).isSuccess();
     }
 
-    public synchronized ActionResult buyoutProperty(
+    public ActionResult buyoutProperty(
             String roomId, String playerId, int turnId, String actionId) {
         return buyoutPropertyInternal(
                 roomId, playerId, turnId, actionId, true
@@ -827,6 +1604,7 @@ public class GameEngine {
 
             if (humanAction) {
                 reclaimHumanControl(player, turnId);
+                player.resetConsecutiveAfkTurns();
             }
 
             Player previousOwner = street.getOwner();
@@ -908,13 +1686,13 @@ public class GameEngine {
 
     // ================= PAY BAIL =================
 
-    public synchronized boolean payBail(String playerId, int turnId) {
+    public boolean payBail(String playerId, int turnId) {
         return payBailInternal(
                 room.getId(), playerId, turnId, newId(), false
         ).isSuccess();
     }
 
-    public synchronized ActionResult payBail(
+    public ActionResult payBail(
             String roomId, String playerId, int turnId, String actionId) {
         return payBailInternal(
                 roomId, playerId, turnId, actionId, true
@@ -964,6 +1742,7 @@ public class GameEngine {
 
             if (humanAction) {
                 reclaimHumanControl(player, turnId);
+                player.resetConsecutiveAfkTurns();
             }
 
             if (!player.payBail()) {
@@ -987,7 +1766,7 @@ public class GameEngine {
 
     // ================= USE ITEM =================
 
-    public synchronized ActionResult useItem(
+    public ActionResult useItem(
             String roomId,
             String playerId,
             int turnId,
@@ -1018,6 +1797,7 @@ public class GameEngine {
             }
 
             reclaimHumanControl(player, turnId);
+            player.resetConsecutiveAfkTurns();
 
             if (itemId == null || itemId.isBlank()
                     || player.getInventory() == null
@@ -1115,14 +1895,14 @@ public class GameEngine {
 
     // ================= UPGRADE PROPERTY =================
 
-    public synchronized boolean upgradeProperty(
+    public boolean upgradeProperty(
             String playerId, int turnId, int tileIndex) {
         return upgradePropertyInternal(
                 room.getId(), playerId, turnId, tileIndex, newId(), false
         ).isSuccess();
     }
 
-    public synchronized ActionResult upgradeProperty(
+    public ActionResult upgradeProperty(
             String roomId, String playerId, int turnId, int tileIndex, String actionId) {
         return upgradePropertyInternal(
                 roomId, playerId, turnId, tileIndex, actionId, true
@@ -1192,6 +1972,11 @@ public class GameEngine {
                             "CANNOT_UPGRADE", "Ô đất đang thế chấp, không thể nâng cấp.",
                             playerId, turnId));
                 }
+                if (street.isUpgradeBlockedByHaunt()) {
+                    return save(result(false, "UPGRADE_PROPERTY", actionId,
+                            "TILE_HAUNTED_NO_UPGRADE", "Ô đất đang bị Bóng ma ám, không thể nâng cấp.",
+                            playerId, turnId));
+                }
                 if (street.getHouseCount() >= 3 && landedHouseCount < 3) {
                     return save(result(false, "UPGRADE_PROPERTY", actionId,
                             "HOTEL_REQUIRES_REVISIT", "Cần quay lại ô đất này ở lượt sau để nâng cấp lên Khách sạn.",
@@ -1207,6 +1992,7 @@ public class GameEngine {
 
                 if (humanAction) {
                     reclaimHumanControl(player, turnId);
+                    player.resetConsecutiveAfkTurns();
                 }
 
                 street.upgradeBuilding();
@@ -1251,6 +2037,11 @@ public class GameEngine {
                             "CANNOT_UPGRADE", "Nhà ga đang thế chấp, không thể nâng cấp.",
                             playerId, turnId));
                 }
+                if (rr.isUpgradeBlockedByHaunt()) {
+                    return save(result(false, "UPGRADE_PROPERTY", actionId,
+                            "TILE_HAUNTED_NO_UPGRADE", "Nhà ga đang bị Bóng ma ám, không thể nâng cấp.",
+                            playerId, turnId));
+                }
                 if (!landedOwnedAtArrival) {
                     return save(result(false, "UPGRADE_PROPERTY", actionId,
                             "RAILROAD_REQUIRES_REVISIT", "Cần quay lại Nhà ga ở lượt sau để nâng cấp.",
@@ -1271,6 +2062,7 @@ public class GameEngine {
 
                 if (humanAction) {
                     reclaimHumanControl(player, turnId);
+                    player.resetConsecutiveAfkTurns();
                 }
 
                 rr.upgradeStation();
@@ -1300,7 +2092,7 @@ public class GameEngine {
 
     // ================= SURRENDER =================
 
-    public synchronized ActionResult surrenderPlayer(
+    public ActionResult surrenderPlayer(
             String roomId, String playerId, String actionId) {
 
         synchronized (room) {
@@ -1382,14 +2174,14 @@ public class GameEngine {
      * Kết thúc lượt.
      * Giữ nguyên phương thức ban đầu trong khung.
      */
-    public synchronized boolean endTurn(String playerId, int turnId) {
+    public boolean endTurn(String playerId, int turnId) {
 
         return endTurnInternal(
                 room.getId(), playerId, turnId, newId(), false
         ).isSuccess();
     }
 
-    public synchronized ActionResult endTurn(
+    public ActionResult endTurn(
             String roomId, String playerId,
             int turnId, String actionId) {
 
@@ -1449,6 +2241,7 @@ public class GameEngine {
 
             if (humanAction) {
                 reclaimHumanControl(player, turnId);
+                player.resetConsecutiveAfkTurns();
             }
 
             return save(finishTurn(
@@ -1478,8 +2271,11 @@ public class GameEngine {
                         "DEBT_PENDING", "Người chơi cần bán tài sản để trả nợ.",
                         playerId, turnId);
             }
-            if (player.getStatus() == PlayerStatus.BANKRUPT) {
-                emit(EngineEvent.Type.PLAYER_BANKRUPT, player, turnId, Map.of("creditorId", ""));
+            if (player.isInsolvent()) {
+                resolveInsolvency(player, player.getPendingBankruptcyCreditor(), turnId);
+            } else if (player.getStatus() == PlayerStatus.BANKRUPT) {
+                emit(EngineEvent.Type.PLAYER_BANKRUPT, player, turnId,
+                        Map.of("creditorId", "", "becameGhost", "false", "nemesisId", ""));
             }
             if (checkGameFinished()) {
                 return result(true, "END_TURN", actionId,
@@ -1511,6 +2307,7 @@ public class GameEngine {
             landedOwnedAtArrival = false;
             upgradesCountThisVisit = 0;
             upgradedThisTurn = false;
+            isBonusRoll = true;
             setActionPhase(TurnPhase.AWAITING_ROLL);
 
             emit(
@@ -1539,13 +2336,19 @@ public class GameEngine {
             return;
         }
 
+        if (previousPlayer != null) {
+            for (PropertyTile pt : previousPlayer.getOwnedProperties()) {
+                pt.tickHaunt();
+            }
+        }
+
         if (room.getTurnId() >= MAX_TURNS) {
             Player richest = findRichestActivePlayer();
             finishGameWithWinner(
                     richest,
                     "TURN_LIMIT_NET_WORTH",
                     "Dẫn đầu tổng tài sản sau " + MAX_TURNS + " lượt",
-                    countNonBankruptPlayers()
+                    countLivingPlayers()
             );
             return;
         }
@@ -1561,6 +2364,10 @@ public class GameEngine {
         landedOwnedAtArrival = false;
         upgradesCountThisVisit = 0;
         upgradedThisTurn = false;
+        isBonusRoll = false;
+        afkCountedThisTurn = false;
+        lastManipulatedByGhostId = null;
+        pendingGhostInterrupt = null;
         room.setLastDice(null);
         currentPhase = TurnPhase.AWAITING_ROLL;
 
@@ -1578,6 +2385,19 @@ public class GameEngine {
                         String.valueOf(room.getTurnId())
                 )
         );
+
+        if (room.getStatus() == RoomStatus.PLAYING && nextPlayer != null && nextPlayer.isGhost()) {
+            nextPlayer.addGrudgePoints(Player.GHOST_GRUDGE_PER_TURN);
+            emit(
+                    EngineEvent.Type.GHOST_GRUDGE_GAINED,
+                    nextPlayer,
+                    room.getTurnId(),
+                    Map.of(
+                            "grudgePoints", String.valueOf(nextPlayer.getGrudgePoints()),
+                            "delta", String.valueOf(Player.GHOST_GRUDGE_PER_TURN)
+                    )
+            );
+        }
 
         if (room.getStatus() == RoomStatus.PLAYING
                 && room.getTurnId() >= 10
@@ -1629,17 +2449,17 @@ public class GameEngine {
         return (p.getPrice() + buildingValue) / 2;
     }
 
-    public synchronized boolean sellProperty(String playerId, int turnId, int tileIndex) {
-        return sellPropertyInternal(room.getId(), playerId, turnId, tileIndex, newId()).isSuccess();
+    public boolean sellProperty(String playerId, int turnId, int tileIndex) {
+        return sellPropertyInternal(room.getId(), playerId, turnId, tileIndex, newId(), false).isSuccess();
     }
 
-    public synchronized ActionResult sellProperty(
+    public ActionResult sellProperty(
             String roomId, String playerId, int turnId, int tileIndex, String actionId) {
-        return sellPropertyInternal(roomId, playerId, turnId, tileIndex, actionId);
+        return sellPropertyInternal(roomId, playerId, turnId, tileIndex, actionId, true);
     }
 
     private ActionResult sellPropertyInternal(
-            String roomId, String playerId, int turnId, int tileIndex, String actionId) {
+            String roomId, String playerId, int turnId, int tileIndex, String actionId, boolean humanAction) {
         synchronized (room) {
             ActionResult old = findDuplicate("SELL_PROPERTY", roomId, playerId, turnId, actionId);
             if (old != null) {
@@ -1667,16 +2487,13 @@ public class GameEngine {
                         "NOT_OWNER", "Bạn không sở hữu tài sản này.",
                         playerId, turnId));
             }
+            if (humanAction && !player.isBot()) {
+                reclaimHumanControl(player, turnId);
+                player.resetConsecutiveAfkTurns();
+            }
 
             int refund = computePropertyRefund(property);
-            if (property instanceof StreetProperty) {
-                StreetProperty sp = (StreetProperty) property;
-                sp.setHouseCount(0);
-                sp.setHasHotel(false);
-            } else if (property instanceof RailroadProperty) {
-                ((RailroadProperty) property).setUpgradeLevel(0);
-            }
-            property.setMortgaged(false);
+            resetPropertyToBank(property);
             player.transferProperty(property, null);
             player.addMoney(refund);
 
@@ -1718,7 +2535,7 @@ public class GameEngine {
         }
     }
 
-    public synchronized ActionResult autoSettleDebt(String playerId, int turnId) {
+    public ActionResult autoSettleDebt(String playerId, int turnId) {
         synchronized (room) {
             if (getActionPhase() != TurnPhase.AWAITING_DEBT_SETTLEMENT) {
                 return result(false, "AUTO_SETTLE_DEBT", newId(),
@@ -1737,7 +2554,7 @@ public class GameEngine {
                 if (!player.hasPendingDebt() || getActionPhase() != TurnPhase.AWAITING_DEBT_SETTLEMENT) {
                     break;
                 }
-                sellPropertyInternal(room.getId(), playerId, turnId, p.getIndex(), newId());
+                sellPropertyInternal(room.getId(), playerId, turnId, p.getIndex(), newId(), false);
             }
             return result(true, "AUTO_SETTLE_DEBT", newId(),
                     "OK", "Đã tự động bán tài sản trả nợ.",
@@ -1745,7 +2562,7 @@ public class GameEngine {
         }
     }
 
-    public synchronized ActionResult handleTimeout(
+    public ActionResult handleTimeout(
             String roomId, String playerId, int turnId,
             String actionId) {
 
@@ -1788,6 +2605,32 @@ public class GameEngine {
                         playerId, turnId));
             }
 
+            if (!player.isBot() && !isBonusRoll && !afkCountedThisTurn) {
+                player.incrementConsecutiveAfkTurns();
+                afkCountedThisTurn = true;
+            }
+
+            if (player.getConsecutiveAfkTurns() >= Player.MAX_CONSECUTIVE_AFK_TURNS) {
+                player.declareBankruptcy(null);
+                clearBotControl();
+                emit(
+                        EngineEvent.Type.PLAYER_SURRENDERED,
+                        player,
+                        turnId,
+                        Map.of(
+                                "reason", "AFK_LIMIT",
+                                "afkTurns", String.valueOf(Player.MAX_CONSECUTIVE_AFK_TURNS)
+                        )
+                );
+                if (!checkGameFinished()) {
+                    advanceTurn(player, turnId);
+                }
+                return save(result(true, "TIMEOUT", actionId,
+                        "AFK_SURRENDER",
+                        "Người chơi đã tự động đầu hàng do AFK " + Player.MAX_CONSECUTIVE_AFK_TURNS + " lượt liên tiếp.",
+                        playerId, turnId));
+            }
+
             phaseBeforeTimeout = currentPhase;
             timeoutPlayerId = playerId;
             timeoutTurnId = turnId;
@@ -1818,7 +2661,7 @@ public class GameEngine {
     /**
      * Kiểm tra Bot có còn quyền xử lý lượt hiện tại không.
      */
-    public synchronized boolean isBotTurnActive(
+    public boolean isBotTurnActive(
             String roomId, String playerId, int turnId) {
 
         synchronized (room) {
@@ -1841,7 +2684,7 @@ public class GameEngine {
     /**
      * Lấy phase mà Bot được phép xử lý.
      */
-    public synchronized TurnPhase getBotActionPhase(
+    public TurnPhase getBotActionPhase(
             String roomId, String playerId, int turnId) {
 
         synchronized (room) {
@@ -2012,10 +2855,10 @@ public class GameEngine {
 
     // ================= CHECK GAME FINISHED =================
 
-    private int countNonBankruptPlayers() {
+    private int countLivingPlayers() {
         int count = 0;
         for (Player player : room.getPlayers()) {
-            if (player.getStatus() != PlayerStatus.BANKRUPT) {
+            if (player.isLiving()) {
                 count++;
             }
         }
@@ -2027,7 +2870,7 @@ public class GameEngine {
         int bestNetWorth = Integer.MIN_VALUE;
         int bestCash = Integer.MIN_VALUE;
         for (Player player : room.getPlayers()) {
-            if (player.getStatus() == PlayerStatus.BANKRUPT) {
+            if (!player.isLiving()) {
                 continue;
             }
             int nw = player.getNetWorth();
@@ -2067,7 +2910,7 @@ public class GameEngine {
     }
 
     private boolean checkInstantWinForPlayer(Player player, int activePlayers) {
-        if (player == null || player.getStatus() == PlayerStatus.BANKRUPT) {
+        if (player == null || !player.isLiving()) {
             return false;
         }
         if (room.getBoard().countFullHotelMonopolies(player) >= 2) {
@@ -2095,7 +2938,7 @@ public class GameEngine {
         Player lastStanding = null;
 
         for (Player player : room.getPlayers()) {
-            if (player.getStatus() != PlayerStatus.BANKRUPT) {
+            if (player.isLiving()) {
                 activePlayers++;
                 lastStanding = player;
             }
@@ -2125,6 +2968,170 @@ public class GameEngine {
     }
 
     // ================= HELPER =================
+
+    private void resolveInsolvency(Player victim, Player creditor, int turnId) {
+        if (victim == null) {
+            return;
+        }
+        victim.clearInsolvent();
+        victim.clearDebt();
+
+        Player revivingGhost = findRevivingGhost(victim);
+        List<PropertyTile> victimProps = new ArrayList<>(victim.getOwnedProperties());
+        int victimCash = victim.getMoney();
+
+        if (revivingGhost != null && revivingGhost.isGhost() && revivingGhost != victim) {
+            int ghostPropCount = (victimProps.size() + 1) / 2;
+            for (int i = 0; i < ghostPropCount && i < victimProps.size(); i++) {
+                PropertyTile prop = victimProps.get(i);
+                prop.clearHaunt();
+                victim.transferProperty(prop, revivingGhost);
+            }
+            for (int i = ghostPropCount; i < victimProps.size(); i++) {
+                PropertyTile prop = victimProps.get(i);
+                prop.clearHaunt();
+                if (creditor != null && creditor != victim) {
+                    victim.transferProperty(prop, creditor);
+                } else {
+                    resetPropertyToBank(prop);
+                    victim.transferProperty(prop, null);
+                }
+            }
+
+            int revivalCash = Math.max(Player.GHOST_REVIVAL_MIN_CASH, victimCash / 2);
+            int remainingCash = Math.max(0, victimCash - revivalCash);
+            if (victimCash > 0) {
+                victim.deductMoney(victimCash);
+            }
+            if (remainingCash > 0) {
+                if (creditor != null && creditor != victim) {
+                    creditor.addMoney(remainingCash);
+                } else {
+                    room.addJackpot(remainingCash);
+                }
+            }
+
+            revivingGhost.reviveFromGhost(revivalCash);
+            clearAllHauntsByGhost(revivingGhost.getId());
+
+            Map<String, String> revData = new LinkedHashMap<>();
+            revData.put("ghostId", revivingGhost.getId());
+            revData.put("victimId", victim.getId());
+            revData.put("cashAwarded", String.valueOf(revivalCash));
+            revData.put("propertiesAwarded", String.valueOf(ghostPropCount));
+            emit(EngineEvent.Type.GHOST_REVIVED, revivingGhost, turnId, revData);
+        } else if (creditor == null && victimCash > 0) {
+            victim.deductMoney(victimCash);
+            room.addJackpot(victimCash);
+        }
+
+        int remainingLiving = 0;
+        for (Player p : room.getPlayers()) {
+            if (p != victim && p.isLiving()) {
+                remainingLiving++;
+            }
+        }
+
+        boolean becameGhost = remainingLiving >= 2;
+        if (becameGhost) {
+            victim.enterGhostMode(creditor);
+        } else {
+            victim.declareBankruptcy(creditor);
+        }
+
+        Map<String, String> bankData = new LinkedHashMap<>();
+        bankData.put("creditorId", creditor == null ? "" : creditor.getId());
+        bankData.put("becameGhost", String.valueOf(becameGhost));
+        bankData.put("nemesisId", victim.getNemesisId() == null ? "" : victim.getNemesisId());
+        emit(EngineEvent.Type.PLAYER_BANKRUPT, victim, turnId, bankData);
+    }
+
+    private Player findRevivingGhost(Player victim) {
+        if (lastManipulatedByGhostId != null) {
+            Player g = findPlayerById(lastManipulatedByGhostId);
+            if (g != null && g.isGhost() && g != victim) {
+                return g;
+            }
+        }
+        for (PropertyTile prop : victim.getOwnedProperties()) {
+            if (prop.isHaunted() && prop.getHauntedByGhostId() != null) {
+                Player g = findPlayerById(prop.getHauntedByGhostId());
+                if (g != null && g.isGhost() && g != victim) {
+                    return g;
+                }
+            }
+        }
+        if (victim.getLastHauntedByGhostId() != null) {
+            Player g = findPlayerById(victim.getLastHauntedByGhostId());
+            if (g != null && g.isGhost() && g != victim) {
+                return g;
+            }
+        }
+        return null;
+    }
+
+    private void clearAllHauntsByGhost(String ghostId) {
+        if (ghostId == null) {
+            return;
+        }
+        for (Tile t : room.getBoard().getTiles()) {
+            if (t instanceof PropertyTile) {
+                PropertyTile pt = (PropertyTile) t;
+                if (ghostId.equals(pt.getHauntedByGhostId())) {
+                    pt.clearHaunt();
+                }
+            }
+        }
+        for (Player p : room.getPlayers()) {
+            if (ghostId.equals(p.getLastHauntedByGhostId())) {
+                p.setLastHauntedByGhostId(null);
+            }
+        }
+    }
+
+    private void resetPropertyToBank(PropertyTile property) {
+        if (property == null) {
+            return;
+        }
+        if (property instanceof StreetProperty) {
+            StreetProperty sp = (StreetProperty) property;
+            sp.setHouseCount(0);
+            sp.setHasHotel(false);
+        } else if (property instanceof RailroadProperty) {
+            ((RailroadProperty) property).setUpgradeLevel(0);
+        }
+        property.setMortgaged(false);
+        property.clearHaunt();
+    }
+
+    private int predictFinalPosition(int startPos) {
+        int pos = ((startPos % 40) + 40) % 40;
+        Tile t = room.getBoard().getTile(pos);
+        int hops = 0;
+        while (t != null && t.isFrozen() && hops < 5) {
+            hops++;
+            pos = (pos + 2) % 40;
+            t = room.getBoard().getTile(pos);
+        }
+        return pos;
+    }
+
+    private String tileName(int index) {
+        Tile t = room.getBoard().getTile(index);
+        return (t != null && t.getName() != null) ? t.getName() : ("Ô #" + index);
+    }
+
+    private Player findPlayerById(String playerId) {
+        if (playerId == null) {
+            return null;
+        }
+        for (Player p : room.getPlayers()) {
+            if (playerId.equals(p.getId())) {
+                return p;
+            }
+        }
+        return null;
+    }
 
     private void landWithAutoShieldTracking(Player player, Tile tile, int turnId) {
         int shieldsBefore = countRentShields(player);
@@ -2316,6 +3323,10 @@ public class GameEngine {
 
         public enum Type {
             GAME_STARTED,
+            ORDER_ROLL_STARTED,
+            ORDER_ROLL_SUBMITTED,
+            ORDER_ROLL_TIEBREAKER,
+            ORDER_ROLL_COMPLETED,
             DICE_ROLLED,
             TILE_RESOLVED,
             PROPERTY_BOUGHT,
@@ -2339,7 +3350,13 @@ public class GameEngine {
             RENT_PAID,
             TAX_PAID,
             JACKPOT_CLAIMED,
-            CARD_DRAWN
+            CARD_DRAWN,
+            TILE_HAUNTED,
+            GHOST_CURSE_SELECTED,
+            GHOST_INTERRUPT_OPENED,
+            GHOST_DICE_MANIPULATED,
+            GHOST_REVIVED,
+            GHOST_GRUDGE_GAINED
         }
 
         private final String eventId;
@@ -2403,6 +3420,259 @@ public class GameEngine {
 
         public Map<String, String> getData() {
             return data;
+        }
+    }
+
+    // =================================================
+    // SNAPSHOT DTOs (ORDER ROLL & GHOST INTERRUPT)
+    // =================================================
+
+    public static final class OrderRollEntry {
+        private final String playerId;
+        private final boolean rolled;
+        private final int dice1;
+        private final int dice2;
+        private final int bonus;
+        private final int penalty;
+        private final int finalScore;
+        private final boolean autoRolled;
+        private final long rolledSeq;
+        private final boolean tied;
+
+        public OrderRollEntry(
+                String playerId,
+                boolean rolled,
+                int dice1,
+                int dice2,
+                int bonus,
+                int penalty,
+                int finalScore,
+                boolean autoRolled,
+                long rolledSeq,
+                boolean tied) {
+            this.playerId = playerId;
+            this.rolled = rolled;
+            this.dice1 = dice1;
+            this.dice2 = dice2;
+            this.bonus = bonus;
+            this.penalty = penalty;
+            this.finalScore = finalScore;
+            this.autoRolled = autoRolled;
+            this.rolledSeq = rolledSeq;
+            this.tied = tied;
+        }
+
+        public String getPlayerId() {
+            return playerId;
+        }
+
+        public boolean isRolled() {
+            return rolled;
+        }
+
+        public int getDice1() {
+            return dice1;
+        }
+
+        public int getDice2() {
+            return dice2;
+        }
+
+        public int getBonus() {
+            return bonus;
+        }
+
+        public int getPenalty() {
+            return penalty;
+        }
+
+        public int getFinalScore() {
+            return finalScore;
+        }
+
+        public boolean isAutoRolled() {
+            return autoRolled;
+        }
+
+        public long getRolledSeq() {
+            return rolledSeq;
+        }
+
+        public boolean isTied() {
+            return tied;
+        }
+    }
+
+    public static final class OrderRollSnapshot {
+        private final int round;
+        private final int timeoutSeconds;
+        private final List<String> activePlayerIds;
+        private final List<OrderRollEntry> entries;
+
+        public OrderRollSnapshot(
+                int round,
+                int timeoutSeconds,
+                List<String> activePlayerIds,
+                List<OrderRollEntry> entries) {
+            this.round = round;
+            this.timeoutSeconds = timeoutSeconds;
+            this.activePlayerIds = Collections.unmodifiableList(new ArrayList<>(activePlayerIds));
+            this.entries = Collections.unmodifiableList(new ArrayList<>(entries));
+        }
+
+        public int getRound() {
+            return round;
+        }
+
+        public int getTimeoutSeconds() {
+            return timeoutSeconds;
+        }
+
+        public List<String> getActivePlayerIds() {
+            return activePlayerIds;
+        }
+
+        public List<OrderRollEntry> getEntries() {
+            return entries;
+        }
+    }
+
+    public static final class GhostInterruptSnapshot {
+        private final int turnId;
+        private final String rollerId;
+        private final int dice1;
+        private final int dice2;
+        private final int total;
+        private final int fromPosition;
+        private final boolean canDecrease;
+        private final boolean canIncrease;
+        private final int timeoutSeconds;
+        private final List<String> eligibleGhostIds;
+        private final List<String> passedGhostIds;
+
+        public GhostInterruptSnapshot(
+                int turnId,
+                String rollerId,
+                int dice1,
+                int dice2,
+                int total,
+                int fromPosition,
+                boolean canDecrease,
+                boolean canIncrease,
+                int timeoutSeconds,
+                List<String> eligibleGhostIds,
+                List<String> passedGhostIds) {
+            this.turnId = turnId;
+            this.rollerId = rollerId;
+            this.dice1 = dice1;
+            this.dice2 = dice2;
+            this.total = total;
+            this.fromPosition = fromPosition;
+            this.canDecrease = canDecrease;
+            this.canIncrease = canIncrease;
+            this.timeoutSeconds = timeoutSeconds;
+            this.eligibleGhostIds = Collections.unmodifiableList(new ArrayList<>(eligibleGhostIds));
+            this.passedGhostIds = Collections.unmodifiableList(new ArrayList<>(passedGhostIds));
+        }
+
+        public int getTurnId() {
+            return turnId;
+        }
+
+        public String getRollerId() {
+            return rollerId;
+        }
+
+        public int getDice1() {
+            return dice1;
+        }
+
+        public int getDice2() {
+            return dice2;
+        }
+
+        public int getTotal() {
+            return total;
+        }
+
+        public int getFromPosition() {
+            return fromPosition;
+        }
+
+        public boolean isCanDecrease() {
+            return canDecrease;
+        }
+
+        public boolean isCanIncrease() {
+            return canIncrease;
+        }
+
+        public int getTimeoutSeconds() {
+            return timeoutSeconds;
+        }
+
+        public List<String> getEligibleGhostIds() {
+            return eligibleGhostIds;
+        }
+
+        public List<String> getPassedGhostIds() {
+            return passedGhostIds;
+        }
+    }
+
+    private static final class OrderRollRecord {
+        final String playerId;
+        final int dice1;
+        final int dice2;
+        final int bonus;
+        final int penalty;
+        final int finalScore;
+        final boolean autoRolled;
+        final long rolledSeq;
+
+        OrderRollRecord(
+                String playerId,
+                int dice1,
+                int dice2,
+                int bonus,
+                int penalty,
+                int finalScore,
+                boolean autoRolled,
+                long rolledSeq) {
+            this.playerId = playerId;
+            this.dice1 = dice1;
+            this.dice2 = dice2;
+            this.bonus = bonus;
+            this.penalty = penalty;
+            this.finalScore = finalScore;
+            this.autoRolled = autoRolled;
+            this.rolledSeq = rolledSeq;
+        }
+    }
+
+    private static final class PendingGhostInterrupt {
+        final int turnId;
+        final String rollerId;
+        final String actionId;
+        final boolean wasInJail;
+        final Dice dice;
+        final int fromPosition;
+        final List<String> eligibleGhostIds = new ArrayList<>();
+        final Set<String> passedGhostIds = new LinkedHashSet<>();
+
+        PendingGhostInterrupt(
+                int turnId,
+                String rollerId,
+                String actionId,
+                boolean wasInJail,
+                Dice dice,
+                int fromPosition) {
+            this.turnId = turnId;
+            this.rollerId = rollerId;
+            this.actionId = actionId;
+            this.wasInJail = wasInJail;
+            this.dice = dice;
+            this.fromPosition = fromPosition;
         }
     }
 }

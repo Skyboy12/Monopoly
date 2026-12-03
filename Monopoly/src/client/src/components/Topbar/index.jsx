@@ -1,6 +1,7 @@
 import { LogOut, Gamepad2, Star } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import Logo from '../Logo'
+import { performLogout } from '../../plugins/sessionGuard'
 
 function readStoredUser() {
   try {
@@ -18,10 +19,8 @@ export default function Topbar({ inGame = false, user = null, onLogout }) {
   const ratingPoints = currentUser.ratingPoints ?? 1000
   const avatarInitial = displayName.charAt(0).toUpperCase()
 
-  const handleLogout = () => {
-    localStorage.removeItem('accessToken')
-    localStorage.removeItem('currentUser')
-    sessionStorage.removeItem('activeRoomId')
+  const handleLogout = async () => {
+    await performLogout()
     if (onLogout) {
       onLogout()
     } else {

@@ -14,7 +14,10 @@ import {
 import Topbar from '../../components/Topbar'
 import Logo from '../../components/Logo'
 import CreateRoomModal from '../../components/CreateRoomModal'
+import SessionGuardModal from '../../components/SessionGuardModal'
 import api, { getApiError, parseGamePayload } from '../../plugins/api'
+import { performLogout } from '../../plugins/sessionGuard'
+import { useSingleTabGuard } from '../../plugins/useSingleTabGuard'
 
 function readStoredUser() {
   try {
@@ -56,6 +59,39 @@ export default function HomePage() {
   const [joiningId, setJoiningId] = useState('')
   const [lobbyError, setLobbyError] = useState('')
   const [currentUser, setCurrentUser] = useState(readStoredUser)
+  const [activeRoom, setActiveRoom] = useState(null)
+  const [loggingOutRejoin, setLoggingOutRejoin] = useState(false)
+
+  const tabGuard = useSingleTabGuard({
+    userId: currentUser.userId || currentUser.id || currentUser.username || '',
+  })
+
+  const normalizeActiveRoom = useCallback((candidate) => {
+    if (!candidate || typeof candidate !== 'object' || !candidate.roomId) return null
+    if (candidate.status === 'FINISHED' || candidate.playerStatus === 'BANKRUPT') return null
+    return {
+      roomId: candidate.roomId,
+      roomName: candidate.roomName || 'Phòng Monopoly',
+      status: candidate.status || 'PLAYING',
+      playerStatus: candidate.playerStatus || 'ACTIVE',
+    }
+  }, [])
+
+  const fetchActiveRoom = useCallback(async () => {
+    try {
+      const response = await api.get('/api/v1/rooms/active')
+      const payload = parseGamePayload(response.data)
+      const normalized = normalizeActiveRoom(payload?.activeRoom ?? payload)
+      setActiveRoom(normalized)
+      if (normalized?.roomId) {
+        sessionStorage.setItem('activeRoomId', normalized.roomId)
+      } else {
+        sessionStorage.removeItem('activeRoomId')
+      }
+    } catch {
+      // Fallback handled by /auth/me or polling
+    }
+  }, [normalizeActiveRoom])
 
   const fetchRooms = useCallback(async () => {
     try {
@@ -85,13 +121,22 @@ export default function HomePage() {
       if (payload && (payload.userId || payload.username)) {
         setCurrentUser(payload)
         localStorage.setItem('currentUser', JSON.stringify(payload))
+        if ('activeRoom' in payload) {
+          const normalized = normalizeActiveRoom(payload.activeRoom)
+          setActiveRoom(normalized)
+          if (normalized?.roomId) {
+            sessionStorage.setItem('activeRoomId', normalized.roomId)
+          } else {
+            sessionStorage.removeItem('activeRoomId')
+          }
+        }
       }
     } catch (error) {
       if (error.response?.status === 401) {
         navigate('/login', { replace: true })
       }
     }
-  }, [navigate])
+  }, [navigate, normalizeActiveRoom])
 
   useEffect(() => {
     const token = localStorage.getItem('accessToken')
@@ -103,16 +148,20 @@ export default function HomePage() {
     Promise.resolve().then(() => {
       if (cancelled) return
       void fetchProfile()
+      void fetchActiveRoom()
       void fetchRooms()
     })
     const timer = window.setInterval(() => {
-      if (!cancelled) void fetchRooms()
+      if (!cancelled) {
+        void fetchRooms()
+        void fetchActiveRoom()
+      }
     }, 5000)
     return () => {
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [navigate, fetchProfile, fetchRooms])
+  }, [navigate, fetchProfile, fetchActiveRoom, fetchRooms])
 
   const openGameRoom = (roomId, turnId = 1) => {
     sessionStorage.setItem('activeRoomId', roomId)
@@ -122,6 +171,11 @@ export default function HomePage() {
   }
 
   const createRoom = async ({ roomName, maxPlayers, botCount = 0 }) => {
+    if (activeRoom?.roomId) {
+      setCreateModal(false)
+      setLobbyError('Bạn đang thuộc một phòng khác. Vui lòng quay lại phòng hiện tại.')
+      return
+    }
     setLobbyError('')
     setCreateError('')
     setCreatingRoom(true)
@@ -129,6 +183,16 @@ export default function HomePage() {
       const response = await api.post('/api/v1/rooms', { roomName, maxPlayers, botCount })
       if (response.data?.type === 'ERROR') {
         const errPayload = parseGamePayload(response.data)
+        const errCode = errPayload.error || errPayload.code || ''
+        if (errCode === 'ALREADY_IN_ANOTHER_ROOM' && errPayload.activeRoomId) {
+          setActiveRoom({
+            roomId: errPayload.activeRoomId,
+            roomName: errPayload.activeRoomName || 'Phòng hiện tại',
+            status: 'PLAYING',
+            playerStatus: 'ACTIVE',
+          })
+          setCreateModal(false)
+        }
         const msg = errPayload.message || errPayload.error || 'Không thể tạo phòng.'
         setCreateError(msg)
         setLobbyError(msg)
@@ -148,6 +212,17 @@ export default function HomePage() {
         navigate('/login', { replace: true })
         return
       }
+      const errData = parseGamePayload(error.response?.data)
+      const errCode = errData?.error || errData?.code || ''
+      if (errCode === 'ALREADY_IN_ANOTHER_ROOM' && errData?.activeRoomId) {
+        setActiveRoom({
+          roomId: errData.activeRoomId,
+          roomName: errData.activeRoomName || 'Phòng hiện tại',
+          status: 'PLAYING',
+          playerStatus: 'ACTIVE',
+        })
+        setCreateModal(false)
+      }
       const msg = getApiError(error, 'Không thể tạo phòng.')
       setCreateError(msg)
       setLobbyError(msg)
@@ -162,10 +237,14 @@ export default function HomePage() {
       setLobbyError('Vui lòng nhập mã phòng hợp lệ.')
       return
     }
+    if (activeRoom?.roomId && activeRoom.roomId !== cleanId) {
+      setLobbyError('Bạn đang ở trong một phòng khác. Vui lòng quay lại phòng hiện tại.')
+      return
+    }
     const isAlreadyHost = rooms.some(
       (r) => r.id === cleanId && currentUser.userId && r.hostId === currentUser.userId,
     )
-    const isAlreadyActive = activeRoomId === cleanId
+    const isAlreadyActive = (activeRoom?.roomId || activeRoomId) === cleanId
     const canReenterDirectly = (code, msg) =>
       code === 'ALREADY_IN_ROOM' ||
       /ALREADY_IN_ROOM/i.test(msg) ||
@@ -180,8 +259,18 @@ export default function HomePage() {
       })
       if (response.data?.type === 'ERROR') {
         const errPayload = parseGamePayload(response.data)
-        const errCode = errPayload.code || response.data?.code || ''
+        const errCode = errPayload.error || errPayload.code || response.data?.code || ''
         const errMsg = errPayload.message || errPayload.error || 'Không thể tham gia phòng.'
+        if (errCode === 'ALREADY_IN_ANOTHER_ROOM' && errPayload.activeRoomId) {
+          setActiveRoom({
+            roomId: errPayload.activeRoomId,
+            roomName: errPayload.activeRoomName || 'Phòng hiện tại',
+            status: 'PLAYING',
+            playerStatus: 'ACTIVE',
+          })
+          setLobbyError(errMsg)
+          return
+        }
         if (canReenterDirectly(errCode, errMsg)) {
           openGameRoom(cleanId)
           return
@@ -199,8 +288,18 @@ export default function HomePage() {
       }
       const status = error.response?.status
       const errData = parseGamePayload(error.response?.data)
-      const errCode = errData?.code || error.response?.data?.code || ''
+      const errCode = errData?.error || errData?.code || error.response?.data?.code || ''
       const errMsg = String(errData?.message || errData?.error || '')
+      if (errCode === 'ALREADY_IN_ANOTHER_ROOM' || errData?.activeRoomId) {
+        setActiveRoom({
+          roomId: errData.activeRoomId || activeRoom?.roomId || '',
+          roomName: errData.activeRoomName || 'Phòng hiện tại',
+          status: 'PLAYING',
+          playerStatus: 'ACTIVE',
+        })
+        setLobbyError(errMsg || 'Bạn đang tham gia một phòng khác.')
+        return
+      }
       if (status === 409 || canReenterDirectly(errCode, errMsg)) {
         openGameRoom(cleanId)
         return
@@ -216,6 +315,13 @@ export default function HomePage() {
     joinRoom(roomCode)
   }
 
+  const handleRejoinLogout = async () => {
+    if (loggingOutRejoin) return
+    setLoggingOutRejoin(true)
+    await performLogout()
+    navigate('/login', { replace: true })
+  }
+
   const openRooms = rooms.filter((room) => room.statusCode !== 'FINISHED')
   const filteredRooms = openRooms.filter((room) => {
     if (activeTab === 'Đang chờ') return room.statusCode === 'WAITING'
@@ -227,7 +333,8 @@ export default function HomePage() {
   const usernameHandle = currentUser.username ? `@${currentUser.username}` : 'Đang đồng bộ...'
   const ratingPoints = currentUser.ratingPoints ?? 1000
   const avatarInitial = displayName.charAt(0).toUpperCase()
-  const activeRoomId = sessionStorage.getItem('activeRoomId')
+  const activeRoomId = activeRoom?.roomId || sessionStorage.getItem('activeRoomId')
+  const hasActiveRoom = Boolean(activeRoom?.roomId)
 
   return (
     <main className="lobby app-shell lobby-redesign">
@@ -305,6 +412,7 @@ export default function HomePage() {
             <button
               type="button"
               className="create-room-hero"
+              disabled={hasActiveRoom}
               onClick={() => {
                 setCreateError('')
                 setCreateModal(true)
@@ -334,8 +442,12 @@ export default function HomePage() {
                   onChange={(event) => setRoomCode(event.target.value)}
                   placeholder="room-xxxxxxxx"
                   aria-label="Mã phòng"
+                  disabled={hasActiveRoom}
                 />
-                <button type="submit" disabled={!roomCode.trim() || Boolean(joiningId)}>
+                <button
+                  type="submit"
+                  disabled={hasActiveRoom || !roomCode.trim() || Boolean(joiningId)}
+                >
                   {joiningId ? 'Đang vào...' : 'Vào phòng'}
                 </button>
               </div>
@@ -415,7 +527,11 @@ export default function HomePage() {
                       <button
                         type="button"
                         className="join-btn room-card-button"
-                        disabled={!isSelfInRoom && (isFull || !isWaiting || joiningId === room.id)}
+                        disabled={
+                          hasActiveRoom
+                            ? room.id !== activeRoom.roomId
+                            : !isSelfInRoom && (isFull || !isWaiting || joiningId === room.id)
+                        }
                         onClick={() => (isSelfInRoom ? openGameRoom(room.id) : joinRoom(room.id))}
                       >
                         {joiningId === room.id
@@ -437,7 +553,7 @@ export default function HomePage() {
         </section>
       </div>
 
-      {createModal && (
+      {createModal && !hasActiveRoom && (
         <CreateRoomModal
           open={createModal}
           onClose={() => setCreateModal(false)}
@@ -446,6 +562,53 @@ export default function HomePage() {
           serverError={createError}
         />
       )}
+
+      {hasActiveRoom && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Quay lại phòng đang chơi">
+          <div className="confirm-modal rejoin-modal">
+            <p className="eyebrow">Phiên chơi đang diễn ra</p>
+            <h2>Bạn có muốn quay lại phòng không</h2>
+            <p>
+              Tài khoản của bạn hiện đang tham gia một trận đấu chưa kết thúc. Vui lòng vào lại
+              phòng hoặc đăng xuất tài khoản.
+            </p>
+            <div className="confirm-modal-meta">
+              <span>
+                Phòng: <strong>{activeRoom.roomName}</strong>
+              </span>
+              <span>
+                Mã phòng: <strong>{activeRoom.roomId}</strong>
+              </span>
+            </div>
+            <div className="confirm-modal-actions">
+              <button
+                type="button"
+                className="confirm-danger"
+                disabled={loggingOutRejoin}
+                onClick={handleRejoinLogout}
+              >
+                {loggingOutRejoin ? 'Đang đăng xuất...' : 'Đăng Xuất'}
+              </button>
+              <button
+                type="button"
+                className="confirm-primary"
+                disabled={loggingOutRejoin}
+                onClick={() => openGameRoom(activeRoom.roomId)}
+              >
+                Vào
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <SessionGuardModal
+        open={tabGuard.tabConflict}
+        takingOver={tabGuard.takingOver}
+        errorMsg={tabGuard.takeoverError}
+        onConfirm={tabGuard.confirmTakeover}
+        onCancel={tabGuard.cancelTakeover}
+      />
     </main>
   )
 }

@@ -108,7 +108,9 @@ public final class HttpResponseWriter {
         if (code == null || code.isBlank()) {
             return 400;
         }
-        if ("UNAUTHORIZED".equals(code) || "INVALID_CREDENTIALS".equals(code)) {
+        if ("UNAUTHORIZED".equals(code)
+                || "INVALID_CREDENTIALS".equals(code)
+                || "SESSION_REVOKED".equals(code)) {
             return 401;
         }
         if (code.startsWith("FORBIDDEN_") || "FORBIDDEN".equals(code)) {
@@ -119,6 +121,8 @@ public final class HttpResponseWriter {
         }
         if ("USERNAME_TAKEN".equals(code)
                 || "ALREADY_IN_ROOM".equals(code)
+                || "ALREADY_IN_ANOTHER_ROOM".equals(code)
+                || "SESSION_CONFLICT".equals(code)
                 || "ROOM_FULL".equals(code)
                 || "ROOM_NOT_WAITING".equals(code)
                 || "CONFLICT".equals(code)) {

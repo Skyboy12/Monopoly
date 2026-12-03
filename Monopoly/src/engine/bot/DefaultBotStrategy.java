@@ -63,6 +63,25 @@ public class DefaultBotStrategy implements BotStrategy {
                     return;
                 }
 
+                if (phase == TurnPhase.ORDER_ROLLING || phase == TurnPhase.AWAITING_GHOST_INTERRUPT) {
+                    return;
+                }
+
+                if (player.isGhost()) {
+                    if (phase == TurnPhase.AWAITING_ROLL) {
+                        if (!sleepQuietly(botStepDelayMs)) {
+                            return;
+                        }
+                        PropertyTile.HauntEffect curse = chooseGhostCurse(room, player);
+                        engine.selectGhostCurse(
+                                roomId, playerId, curse,
+                                java.util.UUID.randomUUID().toString(), false
+                        );
+                        engine.rollDice(playerId, turnId);
+                    }
+                    return;
+                }
+
                 if (phase == TurnPhase.AWAITING_ROLL) {
                     if (!sleepQuietly(botStepDelayMs)) {
                         return;
@@ -192,5 +211,24 @@ public class DefaultBotStrategy implements BotStrategy {
         } catch (RuntimeException e) {
             engine.endTurn(playerId, turnId);
         }
+    }
+
+    private PropertyTile.HauntEffect chooseGhostCurse(GameRoom room, Player ghost) {
+        String nemesisId = ghost.getNemesisId();
+        synchronized (room) {
+            for (Tile t : room.getBoard().getTiles()) {
+                if (t instanceof StreetProperty) {
+                    StreetProperty sp = (StreetProperty) t;
+                    Player owner = sp.getOwner();
+                    if (owner != null && owner.isLiving() && !sp.isHasHotel()
+                            && (nemesisId == null || nemesisId.equals(owner.getId()))) {
+                        if (sp.getHouseCount() >= 2) {
+                            return PropertyTile.HauntEffect.NO_UPGRADE;
+                        }
+                    }
+                }
+            }
+        }
+        return PropertyTile.HauntEffect.RENT_HALVED;
     }
 }

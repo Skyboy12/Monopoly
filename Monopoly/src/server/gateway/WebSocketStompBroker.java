@@ -8,6 +8,7 @@ import network.GameMessage;
 import server.controller.GameWebSocketController;
 import server.exception.GlobalExceptionHandler;
 import server.security.JwtTokenProvider;
+import server.security.SessionManager;
 import server.service.RoomManagerService;
 
 import java.io.ByteArrayOutputStream;
@@ -32,6 +33,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -48,6 +50,9 @@ public final class WebSocketStompBroker {
     private final JwtTokenProvider jwtTokenProvider;
     private final RoomManagerService roomManagerService;
     private final GameWebSocketController wsController;
+    private volatile SessionManager sessionManager;
+    private volatile boolean engineBroadcastManaged = false;
+    private volatile Consumer<String> snapshotEnqueueCallback;
 
     private final Set<StompSession> sessions = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, CopyOnWriteArrayList<SubscriptionEntry>> destinationSubscribers =
@@ -58,9 +63,17 @@ public final class WebSocketStompBroker {
     public WebSocketStompBroker(JwtTokenProvider jwtTokenProvider,
                                 RoomManagerService roomManagerService,
                                 GameWebSocketController wsController) {
+        this(jwtTokenProvider, roomManagerService, wsController, null);
+    }
+
+    public WebSocketStompBroker(JwtTokenProvider jwtTokenProvider,
+                                RoomManagerService roomManagerService,
+                                GameWebSocketController wsController,
+                                SessionManager sessionManager) {
         this.jwtTokenProvider = jwtTokenProvider;
         this.roomManagerService = roomManagerService;
         this.wsController = wsController;
+        this.sessionManager = sessionManager;
         if (roomManagerService != null) {
             roomManagerService.setLogListener((roomId, entry) -> {
                 if (roomId != null && entry != null) {
@@ -80,6 +93,52 @@ public final class WebSocketStompBroker {
             return t;
         });
         this.heartbeatScheduler.scheduleAtFixedRate(this::runHeartbeatTick, 5, 5, TimeUnit.SECONDS);
+    }
+
+    public void setSessionManager(SessionManager sessionManager) {
+        this.sessionManager = sessionManager;
+    }
+
+    public void setEngineBroadcastManaged(boolean engineBroadcastManaged) {
+        this.engineBroadcastManaged = engineBroadcastManaged;
+    }
+
+    public void setSnapshotEnqueueCallback(Consumer<String> snapshotEnqueueCallback) {
+        this.snapshotEnqueueCallback = snapshotEnqueueCallback;
+    }
+
+    /**
+     * Ngắt toàn bộ phiên WebSocket cũ của userId khi tài khoản đăng nhập hoặc chiếm quyền từ thiết bị/tab khác.
+     */
+    public void kickUserSessions(String userId, String reasonMessage) {
+        if (userId == null || userId.isBlank()) {
+            return;
+        }
+        String safeReason = (reasonMessage != null && !reasonMessage.isBlank())
+                ? reasonMessage
+                : "Phiên đăng nhập đã bị thay thế bởi thiết bị hoặc tab khác.";
+        for (StompSession session : new ArrayList<>(sessions)) {
+            if (session.authenticated && userId.equals(session.userId) && !session.closed) {
+                kickSessionRevoked(session, safeReason);
+            }
+        }
+    }
+
+    private void kickSessionRevoked(StompSession session, String reasonMessage) {
+        String jsonBody = String.format(
+                "{\"error\":\"SESSION_REVOKED\",\"message\":\"%s\"}",
+                SimpleJson.escape(reasonMessage)
+        );
+        try {
+            sendStompErrorAndClose(session, "SESSION_REVOKED", null, 4001, "SESSION_REVOKED", jsonBody);
+        } catch (IOException ignored) {
+            cleanupSession(session);
+        } finally {
+            try {
+                session.socket.close();
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     public static boolean isDirectCommandInProgress() {
@@ -454,8 +513,23 @@ public final class WebSocketStompBroker {
             return;
         }
 
+        String sid = jwtTokenProvider.extractSessionId(authHeader);
+        SessionManager sm = this.sessionManager;
+        if (sm != null && !sm.isSessionValid(userId, sid)) {
+            sendStompErrorAndClose(session, "SESSION_REVOKED", null, 4001, "SESSION_REVOKED",
+                    "{\"error\":\"SESSION_REVOKED\",\"message\":\"Phiên đăng nhập đã bị thu hồi hoặc đăng nhập ở thiết bị khác.\"}");
+            return;
+        }
+
+        for (StompSession other : new ArrayList<>(sessions)) {
+            if (other != session && other.authenticated && userId.equals(other.userId) && !other.closed) {
+                kickSessionRevoked(other, "Tài khoản đã kết nối WebSocket từ tab hoặc thiết bị khác.");
+            }
+        }
+
         session.authenticated = true;
         session.userId = userId;
+        session.sessionIdToken = sid;
         session.rawAuthToken = authHeader;
 
         int[] hb = negotiateHeartbeat(getHeaderCaseInsensitive(headers, "heart-beat"));
@@ -602,6 +676,13 @@ public final class WebSocketStompBroker {
             return;
         }
 
+        SessionManager sm = this.sessionManager;
+        if (sm != null && !sm.isSessionValid(userId, session.sessionIdToken)) {
+            sendStompErrorAndClose(session, "SESSION_REVOKED", receipt, 4001, "SESSION_REVOKED",
+                    "{\"error\":\"SESSION_REVOKED\",\"message\":\"Phiên đăng nhập đã bị thu hồi hoặc đăng nhập ở thiết bị khác.\"}");
+            return;
+        }
+
         if (receipt != null && !receipt.isBlank()) {
             sendReceipt(session, receipt);
         }
@@ -675,6 +756,16 @@ public final class WebSocketStompBroker {
                         int tileIndex = SimpleJson.getInt(bodyMap, "tileIndex", -1);
                         yield wsController.handleSellProperty(roomId, userId, turnId, tileIndex, engine);
                     }
+                    case "order-roll" -> wsController.handleOrderRoll(roomId, userId, engine);
+                    case "ghost-nudge-dice" -> {
+                        int delta = SimpleJson.getInt(bodyMap, "delta", 0);
+                        yield wsController.handleGhostNudgeDice(roomId, userId, turnId, delta, engine);
+                    }
+                    case "ghost-pass-interrupt" -> wsController.handleGhostPassInterrupt(roomId, userId, turnId, engine);
+                    case "ghost-select-curse" -> {
+                        String effect = SimpleJson.getString(bodyMap, "effect");
+                        yield wsController.handleGhostSelectCurse(roomId, userId, effect, engine);
+                    }
                     default -> new GameMessage(
                             "ERROR", userId, roomId, turnId,
                             "{\"error\":\"UNKNOWN_ACTION\",\"message\":\"Hành động STOMP không được hỗ trợ.\"}"
@@ -691,6 +782,13 @@ public final class WebSocketStompBroker {
 
         if ("ERROR".equals(result.getType())) {
             sendToPlayerErrors(userId, result);
+        } else if (engineBroadcastManaged) {
+            Consumer<String> enqueue = this.snapshotEnqueueCallback;
+            if (enqueue != null) {
+                enqueue.accept(roomId);
+            } else {
+                broadcastRoomSnapshot(roomId);
+            }
         } else {
             recordDirectCommandLog(roomId, result);
             broadcastToRoom(roomId, result);
@@ -933,6 +1031,16 @@ public final class WebSocketStompBroker {
                                         String messageHeader,
                                         String receiptId,
                                         String jsonBody) throws IOException {
+        sendStompErrorAndClose(session, messageHeader, receiptId, 1008,
+                messageHeader != null ? messageHeader : "STOMP Error", jsonBody);
+    }
+
+    private void sendStompErrorAndClose(StompSession session,
+                                        String messageHeader,
+                                        String receiptId,
+                                        int wsCloseCode,
+                                        String wsCloseReason,
+                                        String jsonBody) throws IOException {
         byte[] bodyBytes = (jsonBody == null ? "" : jsonBody).getBytes(StandardCharsets.UTF_8);
         StringBuilder sb = new StringBuilder();
         sb.append("ERROR\n");
@@ -950,7 +1058,7 @@ public final class WebSocketStompBroker {
         }
         sb.append('\0');
         sendTextFrame(session, sb.toString());
-        sendCloseFrame(session, 1008, messageHeader != null ? messageHeader : "STOMP Error");
+        sendCloseFrame(session, wsCloseCode, wsCloseReason != null ? wsCloseReason : "STOMP Error");
         session.closed = true;
     }
 
@@ -1180,6 +1288,7 @@ public final class WebSocketStompBroker {
         private final Map<String, SubscriptionEntry> subscriptions = new ConcurrentHashMap<>();
         private volatile boolean authenticated = false;
         private volatile String userId = null;
+        private volatile String sessionIdToken = null;
         private volatile String rawAuthToken = null;
         private volatile long lastReadMs = System.currentTimeMillis();
         private volatile long lastWriteMs = System.currentTimeMillis();

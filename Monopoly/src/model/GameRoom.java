@@ -31,6 +31,7 @@ public class GameRoom {
     private String winReason = "";
     private String winReasonLabel = "";
     private final model.event.GameEventManager eventManager;
+    private volatile boolean engineManaged = false;
 
     public GameRoom(String id, String name, int maxPlayers) {
         this.id = id;
@@ -121,6 +122,23 @@ public class GameRoom {
 
     public model.event.GameEventManager getEventManager() {
         return eventManager;
+    }
+
+    public boolean isEngineManaged() {
+        return engineManaged;
+    }
+
+    public void setEngineManaged(boolean engineManaged) {
+        this.engineManaged = engineManaged;
+    }
+
+    public synchronized void reorderPlayers(List<Player> ordered) {
+        if (ordered == null || ordered.isEmpty()) {
+            return;
+        }
+        this.players.clear();
+        this.players.addAll(ordered);
+        this.currentTurnPlayerIndex = 0;
     }
 
     public synchronized int getTurnId() {

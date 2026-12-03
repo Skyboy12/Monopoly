@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Dices, Flame, Handshake, Shield, Snowflake, Sparkles, Zap } from 'lucide-react'
+import { Dices, Flame, Ghost, Handshake, Shield, Snowflake, Sparkles, Timer, Zap } from 'lucide-react'
 import Logo from '../Logo'
 import BoardItemBar from '../BoardItemBar'
 import TileInspector from '../TileInspector'
@@ -68,7 +68,14 @@ export default function Board({
   sellableTileIndices = [],
   forcedDiceValue = null,
   lastRollerName = '',
-  actionBanner = null,
+  centerEvent = null,
+  orderRoll = null,
+  orderRollCountdown = 0,
+  onOrderRoll,
+  ghostInterrupt = null,
+  ghostInterruptCountdown = 0,
+  onGhostNudge,
+  onGhostPass,
 }) {
   const [visualPositions, setVisualPositions] = useState(() =>
     Object.fromEntries(players.map((p) => [p.id, p.position ?? 0])),
@@ -290,6 +297,20 @@ export default function Board({
             }
             const isTargetable = isTargeting && targetableSet.has(tile.index)
             const isTrail = Boolean(trailTiles[tile.index])
+            const hauntEffect = tile.hauntEffect || 'NONE'
+            const hauntTurns = Number(tile.hauntTurnsRemaining ?? 0)
+            const isHaunted = Boolean(
+              tile.hauntedByGhostId && hauntEffect !== 'NONE' && hauntTurns > 0,
+            )
+            const hasBuildingBadge =
+              hasHotel ||
+              (tile.type === 'RAILROAD' && upgradeLevel > 0) ||
+              houseCount > 0
+            const hasAnyBadge =
+              Boolean(ownerColor && ownerSeat) ||
+              hasBuildingBadge ||
+              Boolean(tile.frozen) ||
+              isHaunted
 
             const hasTileFx = itemFx && fxTileIndex === tile.index
             const tileFxClass = hasTileFx
@@ -304,7 +325,7 @@ export default function Board({
 
             return (
               <div
-                className={`board-tile ${corner ? 'corner-tile' : ''} ${edgeClass} ${hasPawns ? 'has-pawns' : ''} ${tile.frozen ? 'tile-frozen' : ''} ${isActiveHere ? 'tile-active' : ''} ${isChance ? 'tile-chance' : ''} ${isChest ? 'tile-chest' : ''} ${isJackpot ? 'tile-jackpot' : ''} ${isTrail ? 'tile-trail' : ''} ${isTargetable ? 'tile-targetable' : ''} ${isHighlightedOwner ? 'tile-owner-highlight' : ''} ${isSellable ? 'tile-sellable' : ''} ${tileFxClass}`}
+                className={`board-tile ${corner ? 'corner-tile' : ''} ${edgeClass} ${hasPawns ? 'has-pawns' : ''} ${tile.frozen ? 'tile-frozen' : ''} ${isHaunted ? 'tile-haunted' : ''} ${isActiveHere ? 'tile-active' : ''} ${isChance ? 'tile-chance' : ''} ${isChest ? 'tile-chest' : ''} ${isJackpot ? 'tile-jackpot' : ''} ${isTrail ? 'tile-trail' : ''} ${isTargetable ? 'tile-targetable' : ''} ${isHighlightedOwner ? 'tile-owner-highlight' : ''} ${isSellable ? 'tile-sellable' : ''} ${tileFxClass}`}
                 style={{
                   gridRow: position.row,
                   gridColumn: position.col,
@@ -330,7 +351,7 @@ export default function Board({
                     }
                   }
                 }}
-                title={`#${tile.index} ${tile.name}${tile.price > 0 ? ` (${formatMoney(tile.price)})` : ''}${ownerInfo ? ` • Chủ: ${ownerInfo.name}` : ''}${currentRent > 0 ? ` • Thuê: ${formatMoney(currentRent)}` : ''}${hasHotel ? ' • Khách sạn' : houseCount > 0 ? ` • ${houseCount} nhà` : tile.type === 'RAILROAD' && upgradeLevel > 0 ? ` • Ga cấp ${upgradeLevel}` : ''}`}
+                title={`#${tile.index} ${tile.name}${tile.price > 0 ? ` (${formatMoney(tile.price)})` : ''}${ownerInfo ? ` • Chủ: ${ownerInfo.name}` : ''}${currentRent > 0 ? ` • Thuê: ${formatMoney(currentRent)}` : ''}${hasHotel ? ' • Khách sạn' : houseCount > 0 ? ` • ${houseCount} nhà` : tile.type === 'RAILROAD' && upgradeLevel > 0 ? ` • Ga cấp ${upgradeLevel}` : ''}${isHaunted ? ` • Bị ám (${hauntEffect === 'NO_UPGRADE' ? 'Khóa nâng cấp' : '-50% thuê'}, ${hauntTurns} lượt)` : ''}`}
               >
                 {isStreet && (
                   <div
@@ -338,44 +359,64 @@ export default function Board({
                     style={{ background: tile.color }}
                   />
                 )}
-                {ownerColor && ownerSeat && (
-                  <span className="tile-owner" style={{ background: ownerColor }}>
-                    {ownerSeat}
-                  </span>
+                {hasAnyBadge && (
+                  <div className="tile-badges-row">
+                    <div className="tile-badges-left">
+                      {hasHotel ? (
+                        <span className="tile-building tile-hotel" title="Khách sạn">
+                          KS
+                        </span>
+                      ) : tile.type === 'RAILROAD' && upgradeLevel > 0 ? (
+                        <span className="tile-building tile-station-lvl" title={`Nhà ga cấp ${upgradeLevel}`}>
+                          G{upgradeLevel}
+                        </span>
+                      ) : (
+                        houseCount > 0 && (
+                          <span className="tile-building tile-houses" title={`${houseCount} nhà`}>
+                            {Array.from({ length: Math.min(4, houseCount) }).map((_, i) => (
+                              <i key={i} />
+                            ))}
+                          </span>
+                        )
+                      )}
+                      {tile.frozen && (
+                        <span className="tile-frozen-badge" title="Ô đang đóng băng">
+                          <Snowflake size={8} />
+                        </span>
+                      )}
+                      {isHaunted && (
+                        <span
+                          className="tile-haunt-badge"
+                          title={
+                            hauntEffect === 'NO_UPGRADE'
+                              ? `Khóa nâng cấp (${hauntTurns} lượt)`
+                              : `Giảm 50% thuê (${hauntTurns} lượt)`
+                          }
+                        >
+                          {hauntEffect === 'NO_UPGRADE' ? '🚫🔨' : '-50%'}
+                        </span>
+                      )}
+                    </div>
+                    {ownerColor && ownerSeat && (
+                      <span className="tile-owner" style={{ background: ownerColor }}>
+                        {ownerSeat}
+                      </span>
+                    )}
+                  </div>
                 )}
-                {hasHotel ? (
-                  <span className="tile-building tile-hotel" title="Khách sạn">
-                    KS
-                  </span>
-                ) : tile.type === 'RAILROAD' && upgradeLevel > 0 ? (
-                  <span className="tile-building tile-station-lvl" title={`Nhà ga cấp ${upgradeLevel}`}>
-                    G{upgradeLevel}
-                  </span>
-                ) : (
-                  houseCount > 0 && (
-                    <span className="tile-building tile-houses" title={`${houseCount} nhà`}>
-                      {Array.from({ length: Math.min(4, houseCount) }).map((_, i) => (
-                        <i key={i} />
-                      ))}
-                    </span>
-                  )
-                )}
-                {tile.frozen && (
-                  <span className="tile-frozen-badge" title="Ô đang đóng băng">
-                    <Snowflake size={9} />
-                  </span>
-                )}
-                <span className="tile-name">{tile.name}</span>
-                {isJackpot ? (
-                  <small className="tile-sub">Quỹ {formatCompactMoney(jackpotPool)}</small>
-                ) : tile.type === 'TAX' && tile.taxAmount > 0 ? (
-                  <small className="tile-sub">Thuế {formatCompactMoney(tile.taxAmount)}</small>
-                ) : (
-                  tile.sub && <small className="tile-sub">{tile.sub}</small>
-                )}
-                {tile.price > 0 && (
-                  <b className="tile-price">{formatCompactMoney(tile.price)}</b>
-                )}
+                <div className="tile-body">
+                  <span className="tile-name">{tile.name}</span>
+                  {isJackpot ? (
+                    <small className="tile-sub">Quỹ {formatCompactMoney(jackpotPool)}</small>
+                  ) : tile.type === 'TAX' && tile.taxAmount > 0 ? (
+                    <small className="tile-sub">Thuế {formatCompactMoney(tile.taxAmount)}</small>
+                  ) : (
+                    tile.sub && <small className="tile-sub">{tile.sub}</small>
+                  )}
+                  {tile.price > 0 && (
+                    <b className="tile-price">{formatCompactMoney(tile.price)}</b>
+                  )}
+                </div>
                 {hasTileFx && itemFx.itemId === 'DYNAMITE' && (
                   <span className="tile-fx-overlay fx-dynamite" aria-hidden="true">
                     <Flame size={18} />
@@ -396,6 +437,7 @@ export default function Board({
                     {playersHere.map((player) => {
                       const isHop = Boolean(hoppingPlayers[player.id])
                       const isTp = Boolean(teleportingPlayers[player.id])
+                      const isGhost = player.status === 'GHOST'
                       const isShieldPawn =
                         itemFx?.itemId === 'RENT_SHIELD' && player.id === itemFx.actorId
                       const isArrestPawn =
@@ -406,12 +448,16 @@ export default function Board({
 
                       return (
                         <span
-                          style={{ background: player.color }}
+                          style={isGhost ? undefined : { background: player.color }}
                           key={player.id}
-                          title={player.name}
-                          className={`${isHop ? 'pawn-hopping' : ''} ${isTp ? 'pawn-teleport' : ''} ${isShieldPawn ? 'pawn-fx-shield' : ''} ${isArrestPawn ? 'pawn-fx-arrest' : ''} ${isSwapPawn ? 'pawn-fx-swap' : ''}`}
+                          title={
+                            isGhost
+                              ? `${player.name} (Bóng ma • Oán hận: ${player.grudgePoints ?? 0})`
+                              : player.name
+                          }
+                          className={`${isGhost ? 'pawn-ghost' : ''} ${isHop ? 'pawn-hopping' : ''} ${isTp ? 'pawn-teleport' : ''} ${isShieldPawn ? 'pawn-fx-shield' : ''} ${isArrestPawn ? 'pawn-fx-arrest' : ''} ${isSwapPawn ? 'pawn-fx-swap' : ''}`}
                         >
-                          {player.avatar}
+                          {isGhost ? '👻' : player.avatar}
                         </span>
                       )
                     })}
@@ -421,7 +467,7 @@ export default function Board({
             )
           })}
 
-          <div className="board-center">
+          <div className={`board-center ${centerEvent ? 'has-center-event' : ''}`}>
             {itemFx && (
               <div className="item-fx-banner" key={itemFx.key || itemFx.itemId} role="status">
                 <Sparkles size={14} />
@@ -433,9 +479,26 @@ export default function Board({
               </div>
             )}
 
-            {actionBanner && (
-              <div className={`action-fx-banner tone-${actionBanner.tone || 'info'}`} key={actionBanner.key} role="status">
-                <span>{actionBanner.text}</span>
+            {centerEvent && (
+              <div
+                className={`center-event-overlay tone-${centerEvent.tone || 'info'}`}
+                key={centerEvent.key}
+                role="status"
+                aria-live="polite"
+              >
+                <div className="center-event-headline">{centerEvent.headline}</div>
+                {centerEvent.route && (
+                  <div className="center-event-route">{centerEvent.route}</div>
+                )}
+                {Array.isArray(centerEvent.effects) && centerEvent.effects.length > 0 && (
+                  <div className="center-event-effects">
+                    {centerEvent.effects.map((line, idx) => (
+                      <div className="center-event-effect-line" key={idx}>
+                        {line}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -512,17 +575,19 @@ export default function Board({
                 <>
                   <button
                     type="button"
-                    className="roll-main"
+                    className={`roll-main ${myPlayer?.status === 'GHOST' && canRoll ? 'roll-ghost' : ''}`}
                     onClick={onRoll}
                     disabled={!canRoll || rolling}
                   >
-                    <Dices size={20} />
+                    {myPlayer?.status === 'GHOST' && canRoll ? <Ghost size={20} /> : <Dices size={20} />}
                     {rolling
                       ? 'Đang tung...'
                       : canRoll
-                        ? isInJail
-                          ? 'Thử gieo đôi ra tù'
-                          : 'Gieo xúc xắc'
+                        ? myPlayer?.status === 'GHOST'
+                          ? 'Gieo xúc xắc Bóng ma'
+                          : isInJail
+                            ? 'Thử gieo đôi ra tù'
+                            : 'Gieo xúc xắc'
                         : 'Chờ lượt'}
                   </button>
                   {isMyTurn && isInJail && canRoll && (canPayBail || canEndTurn) && (
@@ -547,7 +612,9 @@ export default function Board({
                 ) : isMyTurn && phase === 'AWAITING_DECISION' ? (
                   'Chọn hành động nhanh bên trên hoặc ở bảng bên'
                 ) : canRoll ? (
-                  isInJail ? (
+                  myPlayer?.status === 'GHOST' ? (
+                    <>Lượt Bóng ma • Nhấn nút hoặc <kbd>Space</kbd> để di chuyển & ám đất</>
+                  ) : isInJail ? (
                     <>
                       Lượt tù {turnsInJail}/3 • Nhấn nút hoặc <kbd>Space</kbd> để thử gieo đôi
                     </>
@@ -561,6 +628,188 @@ export default function Board({
                 )}
               </small>
             </div>
+
+            {roomStatus === 'PLAYING' && phase === 'ORDER_ROLLING' && (() => {
+              const round = Number(orderRoll?.round ?? 1)
+              const activeIds = Array.isArray(orderRoll?.activePlayerIds)
+                ? orderRoll.activePlayerIds
+                : Array.isArray(orderRoll?.activeOrderRollPlayerIds)
+                  ? orderRoll.activeOrderRollPlayerIds
+                  : players.map((p) => p.id)
+              const activeSet = new Set(activeIds)
+              const entries = Array.isArray(orderRoll?.entries)
+                ? orderRoll.entries
+                : Array.isArray(orderRoll?.rolls)
+                  ? orderRoll.rolls
+                  : orderRoll?.results && typeof orderRoll.results === 'object'
+                    ? Object.entries(orderRoll.results).map(([pid, r]) => ({ playerId: pid, ...r }))
+                    : []
+              const entryByPlayerId = new Map(entries.map((e) => [e.playerId || e.id, e]))
+              const isEntryRolled = (entry) => {
+                if (!entry) return false
+                if (typeof entry.rolled === 'boolean') return entry.rolled
+                return entry.finalScore != null && Number(entry.dice1 ?? entry.d1 ?? 0) > 0
+              }
+              const myEntry = entryByPlayerId.get(myPlayerId)
+              const canMyOrderRoll = activeSet.has(myPlayerId) && !isEntryRolled(myEntry)
+              return (
+                <div className="board-phase-overlay order-roll-overlay" role="dialog" aria-label="Tung xúc xắc phân thứ tự">
+                  <div className="phase-overlay-head">
+                    <div>
+                      <span className="phase-overlay-eyebrow">
+                        {round > 1 ? `Vòng phân định hòa #${round}` : 'Khởi đầu trận đấu • Vòng 1'}
+                      </span>
+                      <h3>Tung xúc xắc thứ tự</h3>
+                    </div>
+                    <span className="phase-overlay-timer">
+                      <Timer size={13} />
+                      {orderRollCountdown}s
+                    </span>
+                  </div>
+                  <p className="phase-overlay-sub">
+                    Tung đôi được <strong>+10 điểm</strong> • Hết giờ tự động tung trừ <strong>-10 điểm</strong>
+                  </p>
+                  <div className="order-roll-list">
+                    {players.map((p) => {
+                      const entry = entryByPlayerId.get(p.id)
+                      const isWaitingRoll = activeSet.has(p.id)
+                      const hasRolled = isEntryRolled(entry)
+                      const dA = entry?.dice1 ?? entry?.d1
+                      const dB = entry?.dice2 ?? entry?.d2
+                      const bonus = Number(entry?.bonus ?? (entry?.isDouble ? 10 : 0))
+                      const penalty = Number(entry?.penalty ?? (entry?.autoRolled ? -10 : 0))
+                      const isDouble = hasRolled && (bonus > 0 || (Number(dA) > 0 && dA === dB))
+                      const isTimeout = hasRolled && (penalty < 0 || Boolean(entry?.autoRolled))
+                      return (
+                        <div className={`order-roll-row ${p.id === myPlayerId ? 'is-me' : ''}`} key={p.id}>
+                          <div className="order-roll-player">
+                            <span className="order-roll-avatar" style={{ background: p.color }}>
+                              {p.avatar}
+                            </span>
+                            <span className="order-roll-name">
+                              {p.name}
+                              {p.id === myPlayerId ? ' (Bạn)' : ''}
+                            </span>
+                          </div>
+                          <div className="order-roll-result">
+                            {hasRolled ? (
+                              <>
+                                <span className="order-roll-dice">
+                                  {dA != null && dB != null ? `${dA}+${dB}` : ''} = <b>{entry.finalScore ?? entry.score}</b>
+                                </span>
+                                {isDouble && <span className="order-badge badge-double">+10 Đôi</span>}
+                                {isTimeout && <span className="order-badge badge-timeout">-10 Hết giờ</span>}
+                              </>
+                            ) : isWaitingRoll ? (
+                              <span className="order-roll-waiting">Chờ tung...</span>
+                            ) : (
+                              <span className="order-roll-done">Đã chốt thứ tự</span>
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    className="roll-main order-roll-btn"
+                    disabled={!canMyOrderRoll}
+                    onClick={() => onOrderRoll?.()}
+                  >
+                    <Dices size={18} />
+                    {canMyOrderRoll ? 'Tung xúc xắc thứ tự' : 'Đã tung — Chờ người chơi khác'}
+                  </button>
+                </div>
+              )
+            })()}
+
+            {roomStatus === 'PLAYING' && phase === 'AWAITING_GHOST_INTERRUPT' && (() => {
+              const dA = Number(ghostInterrupt?.dice1 ?? dice?.dice1 ?? 0)
+              const dB = Number(ghostInterrupt?.dice2 ?? dice?.dice2 ?? 0)
+              const total = Number(ghostInterrupt?.total ?? dA + dB)
+              const rollerId = ghostInterrupt?.rollerId || currentPlayerId
+              const rollerName = ghostInterrupt?.rollerName || playerMap.get(rollerId)?.name || 'Người chơi'
+              const eligibleIds = Array.isArray(ghostInterrupt?.eligibleGhostIds)
+                ? ghostInterrupt.eligibleGhostIds
+                : null
+              const passedIds = Array.isArray(ghostInterrupt?.passedGhostIds)
+                ? ghostInterrupt.passedGhostIds
+                : []
+              const hasPassed = passedIds.includes(myPlayerId)
+              const myGrudge = Number(myPlayer?.grudgePoints ?? 0)
+              const isEligibleGhost =
+                myPlayer?.status === 'GHOST' &&
+                myGrudge >= 2 &&
+                !hasPassed &&
+                (!eligibleIds || eligibleIds.includes(myPlayerId))
+              const turnId = ghostInterrupt?.turnId ?? null
+              const canDecrease =
+                ghostInterrupt?.canDecrease !== undefined
+                  ? Boolean(ghostInterrupt.canDecrease)
+                  : total > 2
+              const canIncrease =
+                ghostInterrupt?.canIncrease !== undefined
+                  ? Boolean(ghostInterrupt.canIncrease)
+                  : total < 12
+              return (
+                <div className="board-phase-overlay ghost-interrupt-overlay" role="dialog" aria-label="Bóng ma can thiệp xúc xắc">
+                  <div className="phase-overlay-head">
+                    <div>
+                      <span className="phase-overlay-eyebrow">👻 Bóng ma Báo thù</span>
+                      <h3>Can thiệp xúc xắc!</h3>
+                    </div>
+                    <span className="phase-overlay-timer timer-ghost">
+                      <Timer size={13} />
+                      {ghostInterruptCountdown}s
+                    </span>
+                  </div>
+                  <div className="ghost-interrupt-dice">
+                    <span>
+                      <strong>{rollerName}</strong> vừa tung:
+                    </span>
+                    <div className="ghost-dice-pill">
+                      {dA} + {dB} = <b>{total}</b>
+                    </div>
+                  </div>
+                  {isEligibleGhost ? (
+                    <>
+                      <p className="phase-overlay-sub">
+                        Dùng <strong>2 Oán hận</strong> (đang có {myGrudge}/10) để bẻ kết quả ±1 bước:
+                      </p>
+                      <div className="ghost-interrupt-actions">
+                        <button
+                          type="button"
+                          className="ghost-nudge-btn"
+                          disabled={!canDecrease || total <= 2 || myGrudge < 2}
+                          onClick={() => onGhostNudge?.(turnId, -1)}
+                        >
+                          -1 ({total > 2 ? total - 1 : 'Min'})
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost-nudge-btn"
+                          disabled={!canIncrease || total >= 12 || myGrudge < 2}
+                          onClick={() => onGhostNudge?.(turnId, 1)}
+                        >
+                          +1 ({total < 12 ? total + 1 : 'Max'})
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost-pass-btn"
+                          onClick={() => onGhostPass?.(turnId)}
+                        >
+                          Bỏ qua
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <p className="phase-overlay-sub">
+                      Đang chờ Bóng ma quyết định bẻ xúc xắc hay bỏ qua...
+                    </p>
+                  )}
+                </div>
+              )
+            })()}
           </div>
         </div>
       </div>

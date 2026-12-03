@@ -57,4 +57,32 @@ public class Dice {
     public boolean isDouble() {
         return !this.forced && this.dice1 > 0 && this.dice1 == this.dice2;
     }
+
+    /**
+     * Điều chỉnh tổng điểm xúc xắc thêm +1 hoặc -1 (dùng cho Ghost Interrupt),
+     * vẫn giữ mỗi viên trong khoảng [1, 6]. Trả về false nếu vượt ngưỡng [2, 12].
+     */
+    public boolean adjustByDelta(int delta) {
+        if (delta != 1 && delta != -1) {
+            return false;
+        }
+        int newTotal = getTotal() + delta;
+        if (newTotal < 2 || newTotal > 12) {
+            return false;
+        }
+        if (delta == 1) {
+            if (this.dice1 < 6) {
+                this.dice1++;
+            } else {
+                this.dice2++;
+            }
+        } else {
+            if (this.dice1 > 1) {
+                this.dice1--;
+            } else {
+                this.dice2--;
+            }
+        }
+        return true;
+    }
 }

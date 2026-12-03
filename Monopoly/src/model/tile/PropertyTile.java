@@ -13,9 +13,18 @@ import model.Player;
  * calculateRent(): phương thức trừu tượng để từng loại con tự tính tiền thuê.
  */
 public abstract class PropertyTile extends Tile {
+    public enum HauntEffect {
+        NONE,
+        RENT_HALVED,
+        NO_UPGRADE
+    }
+
     private final int price;
     private volatile Player owner;
     private volatile boolean mortgaged;
+    private volatile String hauntedByGhostId;
+    private volatile HauntEffect hauntEffect = HauntEffect.NONE;
+    private volatile int hauntTurnsRemaining = 0;
 
     public PropertyTile(int index, String name, int price) {
         super(index, name);
@@ -48,6 +57,57 @@ public abstract class PropertyTile extends Tile {
         return this.owner != null;
     }
 
+    public synchronized void haunt(String ghostId, HauntEffect effect, int turns) {
+        if (ghostId == null || ghostId.isBlank() || effect == null || effect == HauntEffect.NONE || turns <= 0) {
+            clearHaunt();
+            return;
+        }
+        this.hauntedByGhostId = ghostId;
+        this.hauntEffect = effect;
+        this.hauntTurnsRemaining = turns;
+    }
+
+    public synchronized void tickHaunt() {
+        if (this.hauntTurnsRemaining > 0) {
+            this.hauntTurnsRemaining--;
+            if (this.hauntTurnsRemaining <= 0) {
+                clearHaunt();
+            }
+        }
+    }
+
+    public synchronized void clearHaunt() {
+        this.hauntedByGhostId = null;
+        this.hauntEffect = HauntEffect.NONE;
+        this.hauntTurnsRemaining = 0;
+    }
+
+    public boolean isHaunted() {
+        return this.hauntEffect != HauntEffect.NONE
+                && this.hauntTurnsRemaining > 0
+                && this.hauntedByGhostId != null;
+    }
+
+    public boolean isRentHalvedByHaunt() {
+        return isHaunted() && this.hauntEffect == HauntEffect.RENT_HALVED;
+    }
+
+    public boolean isUpgradeBlockedByHaunt() {
+        return isHaunted() && this.hauntEffect == HauntEffect.NO_UPGRADE;
+    }
+
+    public String getHauntedByGhostId() {
+        return this.hauntedByGhostId;
+    }
+
+    public HauntEffect getHauntEffect() {
+        return this.hauntEffect;
+    }
+
+    public int getHauntTurnsRemaining() {
+        return this.hauntTurnsRemaining;
+    }
+
     /**
      * Phương thức đa hình tính tiền thuê dựa theo từng loại tài sản cụ thể.
      */
@@ -55,7 +115,7 @@ public abstract class PropertyTile extends Tile {
 
     @Override
     public void onLand(Player player, GameRoom room) {
-        if (player == null) {
+        if (player == null || player.isGhost()) {
             return;
         }
 
@@ -86,11 +146,16 @@ public abstract class PropertyTile extends Tile {
         // 3. Nếu đã có chủ khác -> tính tiền thuê đa hình (nhân hệ số sự kiện nếu có) và yêu cầu player trả tiền cho chủ đất
         int multiplier = (room != null) ? room.getRentMultiplier() : 1;
         int rent = calculateRent(room) * multiplier;
+        if (isRentHalvedByHaunt()) {
+            rent = rent / 2;
+        }
         if (rent > 0) {
             boolean success = player.pay(rent, this.owner);
             if (!success) {
                 if (player.getMoney() + player.getLiquidationValue() >= rent) {
                     player.registerDebt(rent, this.owner, false);
+                } else if (room != null && room.isEngineManaged()) {
+                    player.registerInsolvent(this.owner);
                 } else {
                     // Người chơi không đủ tiền trả nợ -> Tuyên bố phá sản trước chủ nợ (owner)
                     player.declareBankruptcy(this.owner);

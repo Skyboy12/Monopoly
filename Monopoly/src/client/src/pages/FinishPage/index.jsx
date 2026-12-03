@@ -2,8 +2,10 @@ import { useEffect, useState } from 'react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { Crown, Building2, Coins, LogOut, Trophy } from 'lucide-react'
 import Logo from '../../components/Logo'
+import SessionGuardModal from '../../components/SessionGuardModal'
 import { PLAYER_COLORS } from '../../data/gameData'
 import api, { parseGamePayload } from '../../plugins/api'
+import { useSingleTabGuard } from '../../plugins/useSingleTabGuard'
 import { formatMoney } from '../../utils/money'
 
 function computeStandings(players, tiles, winnerId = '') {
@@ -76,6 +78,7 @@ export default function FinishPage() {
   const location = useLocation()
   const [searchParams] = useSearchParams()
   const roomIdFromUrl = searchParams.get('roomId') || ''
+  const tabGuard = useSingleTabGuard()
 
   const [matchState, setMatchState] = useState(() => {
     if (Array.isArray(location.state?.players) && location.state.players.length > 0) {
@@ -241,7 +244,13 @@ export default function FinishPage() {
                   <b>{player.name}</b>
                   {player.rank === 1 && <em>Vô địch</em>}
                 </div>
-                <span>{player.isBankrupt ? 'Phá sản' : 'Hoạt động'}</span>
+                <span>
+                  {player.isBankrupt
+                    ? 'Phá sản'
+                    : player.status === 'GHOST'
+                      ? 'Bóng ma'
+                      : 'Hoạt động'}
+                </span>
                 <span>{formatMoney(player.cash)}</span>
                 <span>{player.propertyCount} ô ({formatMoney(player.assetValue)})</span>
                 <span>{formatMoney(player.netWorth)}</span>
@@ -261,6 +270,14 @@ export default function FinishPage() {
           </button>
         </div>
       </div>
+
+      <SessionGuardModal
+        open={tabGuard.tabConflict}
+        takingOver={tabGuard.takingOver}
+        errorMsg={tabGuard.takeoverError}
+        onConfirm={tabGuard.confirmTakeover}
+        onCancel={tabGuard.cancelTakeover}
+      />
     </main>
   )
 }

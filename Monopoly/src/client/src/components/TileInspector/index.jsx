@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { Building2, Crosshair, Lock, ShieldAlert, Snowflake, Users, X } from 'lucide-react'
+import { Building2, Crosshair, Ghost, Lock, ShieldAlert, Snowflake, Users, X } from 'lucide-react'
 import { BAIL_AMOUNT, GO_REWARD, formatMoney } from '../../utils/money'
 
 const TYPE_LABELS = {
@@ -138,7 +138,7 @@ export default function TileInspector({
           </button>
         </div>
 
-        {(tile.frozen || tile.mortgaged || rentMultiplier > 1) && (
+        {(tile.frozen || tile.mortgaged || rentMultiplier > 1 || (tile.hauntedByGhostId && tile.hauntEffect && tile.hauntEffect !== 'NONE' && (tile.hauntTurnsRemaining ?? 0) > 0)) && (
           <div className="tile-inspector-flags">
             {tile.frozen && (
               <span className="inspector-flag flag-frozen">
@@ -148,6 +148,14 @@ export default function TileInspector({
             {tile.mortgaged && (
               <span className="inspector-flag flag-mortgaged">
                 <Lock size={12} /> Đã thế chấp
+              </span>
+            )}
+            {tile.hauntedByGhostId && tile.hauntEffect && tile.hauntEffect !== 'NONE' && (tile.hauntTurnsRemaining ?? 0) > 0 && (
+              <span className="inspector-flag flag-haunted">
+                <Ghost size={12} />{' '}
+                {tile.hauntEffect === 'NO_UPGRADE'
+                  ? `Bị ám: Khóa nâng cấp (${tile.hauntTurnsRemaining} lượt)`
+                  : `Bị ám: Giảm 50% tiền thuê (${tile.hauntTurnsRemaining} lượt)`}
               </span>
             )}
             {rentMultiplier > 1 && isPurchasable && (
@@ -285,7 +293,7 @@ export default function TileInspector({
                     <i style={{ background: p.color }}>{p.avatar}</i>
                     <span>
                       {p.name}
-                      {p.inJail && tile.index === 10 ? ' (Đang ở tù)' : ''}
+                      {p.status === 'GHOST' ? ' (Bóng ma)' : p.inJail && tile.index === 10 ? ' (Đang ở tù)' : ''}
                     </span>
                   </span>
                 ))}

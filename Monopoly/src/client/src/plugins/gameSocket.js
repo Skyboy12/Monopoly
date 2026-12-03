@@ -20,10 +20,22 @@ export function createGameSocket({
 
   const noopSender = () => false
 
-  const handleUnauthorized = (msg) => {
+  const handleUnauthorized = (msg, revoked = false) => {
     onStatusChange?.('unauthorized')
     localStorage.removeItem('accessToken')
     localStorage.removeItem('currentUser')
+    localStorage.removeItem('sessionId')
+    sessionStorage.removeItem('activeRoomId')
+    if (revoked || /SESSION_REVOKED/i.test(String(msg || ''))) {
+      sessionStorage.setItem(
+        'authNotice',
+        msg && !/SESSION_REVOKED/i.test(msg)
+          ? msg
+          : 'Tài khoản đã đăng nhập ở thiết bị khác. Bạn đã bị đăng xuất.',
+      )
+    } else if (msg) {
+      sessionStorage.setItem('authNotice', msg)
+    }
     if (msg) {
       onError?.(msg)
     }
@@ -42,6 +54,10 @@ export function createGameSocket({
       sendItem: noopSender,
       sendEndTurn: noopSender,
       sendPayBail: noopSender,
+      sendOrderRoll: noopSender,
+      sendGhostNudgeDice: noopSender,
+      sendGhostPassInterrupt: noopSender,
+      sendGhostSelectCurse: noopSender,
       disconnect: () => {},
     }
   }
@@ -89,7 +105,18 @@ export function createGameSocket({
     if (userId) {
       client.subscribe(`/queue/player/${userId}/errors`, (frame) => {
         try {
-          onMessage?.(JSON.parse(frame.body))
+          const parsed = JSON.parse(frame.body)
+          const rawErr = JSON.stringify(parsed || '')
+          if (parsed?.type === 'SESSION_REVOKED' || /SESSION_REVOKED/i.test(rawErr)) {
+            active = false
+            client.deactivate()
+            handleUnauthorized(
+              parsed?.message || 'Phiên đăng nhập đã bị thu hồi do đăng nhập ở thiết bị khác.',
+              true,
+            )
+            return
+          }
+          onMessage?.(parsed)
         } catch {
           onError?.('Không thể đọc thông báo lỗi từ máy chủ.')
         }
@@ -104,7 +131,16 @@ export function createGameSocket({
     onDisconnect?.()
   }
 
-  client.onWebSocketClose = () => {
+  client.onWebSocketClose = (event) => {
+    if (event?.code === 4001 || /SESSION_REVOKED/i.test(String(event?.reason || ''))) {
+      active = false
+      client.deactivate()
+      handleUnauthorized(
+        event?.reason || 'Phiên đăng nhập đã bị thu hồi do đăng nhập ở thiết bị khác.',
+        true,
+      )
+      return
+    }
     if (active) {
       onStatusChange?.(hasConnectedOnce ? 'reconnecting' : 'connecting')
       onDisconnect?.()
@@ -124,10 +160,10 @@ export function createGameSocket({
       }
     }
     const rawError = `${frame.headers?.message || ''} ${frame.body || ''} ${msg}`
-    if (/UNAUTHORIZED/i.test(rawError)) {
+    if (/SESSION_REVOKED|UNAUTHORIZED/i.test(rawError)) {
       active = false
       client.deactivate()
-      handleUnauthorized(msg)
+      handleUnauthorized(msg, /SESSION_REVOKED/i.test(rawError))
       return
     }
     onError?.(msg)
@@ -165,6 +201,19 @@ export function createGameSocket({
       send(`/app/room/${roomId}/end-turn`, { roomId, playerId: userId, turnId }),
     sendPayBail: (turnId) =>
       send(`/app/room/${roomId}/pay-bail`, { roomId, playerId: userId, turnId }),
+    sendOrderRoll: () =>
+      send(`/app/room/${roomId}/order-roll`, { roomId, playerId: userId }),
+    sendGhostNudgeDice: (turnId, delta) =>
+      send(`/app/room/${roomId}/ghost-nudge-dice`, { roomId, playerId: userId, turnId, delta }),
+    sendGhostPassInterrupt: (turnId) =>
+      send(`/app/room/${roomId}/ghost-pass-interrupt`, { roomId, playerId: userId, turnId }),
+    sendGhostSelectCurse: (curseEffect) =>
+      send(`/app/room/${roomId}/ghost-select-curse`, {
+        roomId,
+        playerId: userId,
+        effect: curseEffect,
+        curseEffect,
+      }),
     disconnect: () => {
       active = false
       client.deactivate()

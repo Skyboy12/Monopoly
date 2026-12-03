@@ -4,6 +4,7 @@ import engine.GameEngine;
 import engine.GameEngine.ActionResult;
 import model.GameRoom;
 import model.Player;
+import model.PlayerStatus;
 import model.RoomStatus;
 import network.GameMessage;
 import server.gateway.SimpleJson;
@@ -69,6 +70,11 @@ public class RoomRestController {
             return errorMessage(null, hostUserId, 0, "INVALID_MAX_PLAYERS", "Số người chơi tối đa phải từ 2 đến 4.");
         }
 
+        GameRoom existingActive = roomManagerService.findActiveRoomForUser(hostUserId);
+        if (existingActive != null) {
+            return alreadyInAnotherRoomError(hostUserId, existingActive);
+        }
+
         String roomId = "room-" + UUID.randomUUID().toString().substring(0, 8);
         GameRoom room = roomManagerService.createRoomWithHost(roomId, roomName.trim(), maxPlayers, hostUserId);
 
@@ -106,7 +112,29 @@ public class RoomRestController {
             return errorMessage(roomId, userId, 0, "ROOM_NOT_FOUND", "Không tìm thấy phòng chơi.");
         }
 
+        GameRoom existingActive = roomManagerService.findActiveRoomForUser(userId);
+        if (existingActive != null && !existingActive.getId().equals(roomId)) {
+            return alreadyInAnotherRoomError(userId, existingActive);
+        }
+
         synchronized (room) {
+            Player existingMember = findPlayer(room, userId);
+            if (existingMember != null) {
+                if (room.getStatus() == RoomStatus.FINISHED) {
+                    return errorMessage(roomId, userId, room.getTurnId(), "ROOM_NOT_WAITING", "Phòng đã kết thúc.");
+                }
+                if (existingMember.getStatus() == PlayerStatus.BANKRUPT) {
+                    return errorMessage(roomId, userId, room.getTurnId(), "PLAYER_BANKRUPT", "Bạn đã phá sản hoặc đầu hàng trong phòng này.");
+                }
+                return new GameMessage(
+                        "ROOM_JOINED",
+                        userId,
+                        room.getId(),
+                        room.getTurnId(),
+                        toRoomSummaryDtoJson(room)
+                );
+            }
+
             if (room.getStatus() != RoomStatus.WAITING) {
                 return errorMessage(roomId, userId, room.getTurnId(), "ROOM_NOT_WAITING", "Phòng đã bắt đầu hoặc kết thúc.");
             }
@@ -136,7 +164,7 @@ public class RoomRestController {
     }
 
     /**
-     * API 4: POST /api/v1/rooms/{roomId}/leave - Rời khỏi phòng chơi.
+     * API 4: POST /api/v1/rooms/{roomId}/leave - Rời khỏi phòng chơi (trong lúc PLAYING chỉ detach, không đầu hàng).
      */
     public GameMessage leaveRoom(String roomId, String userId) {
         GameRoom room = roomManagerService.getRoom(roomId);
@@ -144,22 +172,15 @@ public class RoomRestController {
             return errorMessage(roomId, userId, 0, "ROOM_NOT_FOUND", "Không tìm thấy phòng chơi.");
         }
 
-        boolean isPlaying;
         synchronized (room) {
-            isPlaying = (room.getStatus() == RoomStatus.PLAYING);
-        }
+            Player member = findPlayer(room, userId);
+            if (member == null) {
+                return errorMessage(roomId, userId, room.getTurnId(), "PLAYER_NOT_IN_ROOM", "Người chơi không có trong phòng.");
+            }
 
-        if (isPlaying) {
-            GameEngine engine = roomManagerService.getEngine(roomId);
-            if (engine != null) {
-                ActionResult result = engine.surrenderPlayer(roomId, userId, "LEAVE-" + UUID.randomUUID());
-                if (!result.isSuccess()) {
-                    synchronized (room) {
-                        return errorMessage(roomId, userId, room.getTurnId(), result.getCode(), result.getMessage());
-                    }
-                }
-                roomManagerService.touchRoom(roomId);
-                synchronized (room) {
+            RoomStatus status = room.getStatus();
+            if (status == RoomStatus.PLAYING) {
+                if (member.getStatus() == PlayerStatus.BANKRUPT) {
                     return new GameMessage(
                             "ROOM_LEFT",
                             userId,
@@ -168,10 +189,26 @@ public class RoomRestController {
                             toRoomSummaryDtoJson(room)
                     );
                 }
+                roomManagerService.touchRoom(roomId);
+                return new GameMessage(
+                        "ROOM_DETACHED",
+                        userId,
+                        room.getId(),
+                        room.getTurnId(),
+                        toRoomSummaryDtoJson(room)
+                );
             }
-        }
 
-        synchronized (room) {
+            if (status == RoomStatus.FINISHED) {
+                return new GameMessage(
+                        "ROOM_LEFT",
+                        userId,
+                        room.getId(),
+                        room.getTurnId(),
+                        toRoomSummaryDtoJson(room)
+                );
+            }
+
             boolean removed = room.removePlayer(userId);
             if (!removed) {
                 return errorMessage(roomId, userId, room.getTurnId(), "PLAYER_NOT_IN_ROOM", "Người chơi không có trong phòng.");
@@ -193,6 +230,44 @@ public class RoomRestController {
 
             return new GameMessage(
                     "ROOM_LEFT",
+                    userId,
+                    room.getId(),
+                    room.getTurnId(),
+                    toRoomSummaryDtoJson(room)
+            );
+        }
+    }
+
+    /**
+     * API 4b: POST /api/v1/rooms/{roomId}/surrender - Đầu hàng ván đấu đang diễn ra.
+     */
+    public GameMessage surrenderRoom(String roomId, String userId) {
+        if (userId == null || userId.isBlank()) {
+            return errorMessage(roomId, null, 0, "UNAUTHORIZED", "Thiếu thông tin người chơi.");
+        }
+        GameRoom room = roomManagerService.getRoom(roomId);
+        GameEngine engine = roomManagerService.getEngine(roomId);
+        if (room == null || engine == null) {
+            return errorMessage(roomId, userId, 0, "ROOM_NOT_FOUND", "Không tìm thấy phòng chơi.");
+        }
+
+        synchronized (room) {
+            if (room.getStatus() != RoomStatus.PLAYING) {
+                return errorMessage(roomId, userId, room.getTurnId(), "ROOM_NOT_PLAYING", "Chỉ có thể đầu hàng khi ván đấu đang diễn ra.");
+            }
+        }
+
+        ActionResult result = engine.surrenderPlayer(roomId, userId, "SURRENDER-" + UUID.randomUUID());
+        if (!result.isSuccess()) {
+            synchronized (room) {
+                return errorMessage(roomId, userId, room.getTurnId(), result.getCode(), result.getMessage());
+            }
+        }
+
+        roomManagerService.touchRoom(roomId);
+        synchronized (room) {
+            return new GameMessage(
+                    "PLAYER_SURRENDERED",
                     userId,
                     room.getId(),
                     room.getTurnId(),
@@ -226,7 +301,7 @@ public class RoomRestController {
             }
         }
 
-        ActionResult result = engine.startGame(roomId, "START-" + UUID.randomUUID());
+        ActionResult result = engine.startGame(roomId, "START-" + UUID.randomUUID(), true);
         if (!result.isSuccess()) {
             synchronized (room) {
                 return errorMessage(roomId, hostUserId, room.getTurnId(), result.getCode(), result.getMessage());
@@ -268,6 +343,34 @@ public class RoomRestController {
                 SimpleJson.escape(hostName),
                 room.getTurnId()
         );
+    }
+
+    private Player findPlayer(GameRoom room, String playerId) {
+        if (room == null || playerId == null) {
+            return null;
+        }
+        for (Player p : room.getPlayers()) {
+            if (playerId.equals(p.getId())) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    private GameMessage alreadyInAnotherRoomError(String userId, GameRoom activeRoom) {
+        String activeId = activeRoom.getId();
+        String activeName = activeRoom.getName();
+        String msg = String.format(
+                "Bạn đang ở trong phòng \"%s\" (%s). Vui lòng quay lại phòng hoặc đầu hàng trước.",
+                activeName, activeId
+        );
+        String payload = String.format(
+                "{\"error\":\"ALREADY_IN_ANOTHER_ROOM\",\"activeRoomId\":\"%s\",\"activeRoomName\":\"%s\",\"message\":\"%s\"}",
+                SimpleJson.escape(activeId),
+                SimpleJson.escape(activeName),
+                SimpleJson.escape(msg)
+        );
+        return new GameMessage("ERROR", userId, activeId, activeRoom.getTurnId(), payload);
     }
 
     private GameMessage errorMessage(String roomId, String senderId, int turnId, String code, String message) {

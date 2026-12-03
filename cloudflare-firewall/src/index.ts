@@ -165,6 +165,10 @@ export default {
       path.startsWith('/api/v1/rooms') ||
       path === '/api/v1/auth/me' ||
       path === '/api/auth/me' ||
+      path === '/api/v1/auth/logout' ||
+      path === '/api/auth/logout' ||
+      path === '/api/v1/auth/takeover' ||
+      path === '/api/auth/takeover' ||
       path === '/api/v1/users/me';
     if (isProtectedApi) {
       const authHeader = request.headers.get('Authorization');

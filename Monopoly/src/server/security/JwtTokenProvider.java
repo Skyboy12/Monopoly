@@ -32,9 +32,16 @@ public class JwtTokenProvider {
     }
 
     /**
-     * Sinh JWT Token khi người chơi đăng nhập thành công.
+     * Sinh JWT Token khi người chơi đăng nhập thành công (không gắn sessionId, cho legacy tests).
      */
     public String generateToken(String userId, String username) {
+        return generateToken(userId, username, null);
+    }
+
+    /**
+     * Sinh JWT Token gắn sessionId (claim "sid") để kiểm soát 1 phiên hoạt động.
+     */
+    public String generateToken(String userId, String username, String sessionId) {
         if (userId == null || userId.isBlank() || username == null || username.isBlank()) {
             throw new IllegalArgumentException("userId và username không được để trống.");
         }
@@ -48,6 +55,9 @@ public class JwtTokenProvider {
         claims.put("sub", rawUserId);
         claims.put("userId", rawUserId);
         claims.put("username", username);
+        if (sessionId != null && !sessionId.isBlank()) {
+            claims.put("sid", sessionId);
+        }
         claims.put("iat", now / 1000);
         claims.put("exp", exp / 1000);
         String payloadJson = SimpleJson.stringify(claims);
@@ -122,6 +132,20 @@ public class JwtTokenProvider {
             String payloadJson = new String(base64UrlDecode(parts[1]), StandardCharsets.UTF_8);
             Map<String, Object> claims = SimpleJson.parseObject(payloadJson);
             return SimpleJson.getString(claims, "username");
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public String extractSessionId(String token) {
+        if (!validateToken(token)) {
+            return null;
+        }
+        try {
+            String[] parts = stripBearer(token).split("\\.");
+            String payloadJson = new String(base64UrlDecode(parts[1]), StandardCharsets.UTF_8);
+            Map<String, Object> claims = SimpleJson.parseObject(payloadJson);
+            return SimpleJson.getString(claims, "sid");
         } catch (Exception e) {
             return null;
         }

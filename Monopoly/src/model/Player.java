@@ -20,6 +20,12 @@ import java.util.List;
  */
 public class Player {
     public static final int BAIL_AMOUNT = 50_000;
+    public static final int GHOST_START_GRUDGE = 1;
+    public static final int GHOST_GRUDGE_PER_TURN = 1;
+    public static final int GHOST_NUDGE_COST = 2;
+    public static final int GHOST_MAX_GRUDGE = 10;
+    public static final int GHOST_REVIVAL_MIN_CASH = 400_000;
+    public static final int MAX_CONSECUTIVE_AFK_TURNS = 10;
 
     private final String id;
     private final String name;
@@ -33,6 +39,15 @@ public class Player {
     private int pendingDebt;
     private Player pendingCreditor;
     private boolean pendingDebtIsBail;
+
+    // Ghost / Vengeance & AFK tracking
+    private String nemesisId;
+    private int grudgePoints;
+    private PropertyTile.HauntEffect ghostCursePreference = PropertyTile.HauntEffect.RENT_HALVED;
+    private String lastHauntedByGhostId;
+    private int consecutiveAfkTurns;
+    private Player pendingBankruptcyCreditor;
+    private boolean insolvent;
 
     public Player(String id, String name, int initialMoney) {
         this.id = id;
@@ -162,18 +177,46 @@ public class Player {
     }
 
     public void declareBankruptcy(Player creditor) {
+        evacuateAssetsAndSetStatus(creditor, PlayerStatus.BANKRUPT);
+    }
+
+    public void enterGhostMode(Player creditor) {
+        evacuateAssetsAndSetStatus(creditor, PlayerStatus.GHOST);
+    }
+
+    private void evacuateAssetsAndSetStatus(Player creditor, PlayerStatus targetStatus) {
         List<PropertyTile> propsToTransfer;
         int remainingMoney;
         synchronized (this) {
-            this.status = PlayerStatus.BANKRUPT;
+            this.status = targetStatus;
+            this.turnsInJail = 0;
+            this.rentShieldActive = false;
+            this.pendingDebt = 0;
+            this.pendingCreditor = null;
+            this.pendingDebtIsBail = false;
+            this.insolvent = false;
+            this.pendingBankruptcyCreditor = null;
+
+            if (targetStatus == PlayerStatus.GHOST) {
+                this.nemesisId = (creditor != null && creditor != this) ? creditor.getId() : null;
+                this.grudgePoints = GHOST_START_GRUDGE;
+                if (this.ghostCursePreference == null || this.ghostCursePreference == PropertyTile.HauntEffect.NONE) {
+                    this.ghostCursePreference = PropertyTile.HauntEffect.RENT_HALVED;
+                }
+            } else {
+                this.nemesisId = null;
+                this.grudgePoints = 0;
+            }
+
             propsToTransfer = new ArrayList<>(this.ownedProperties);
             this.ownedProperties.clear();
             remainingMoney = this.money;
             this.money = 0;
 
-            if (creditor == null) {
+            if (creditor == null || creditor == this) {
                 for (PropertyTile prop : propsToTransfer) {
                     prop.setMortgaged(false);
+                    prop.clearHaunt();
                     if (prop instanceof StreetProperty) {
                         StreetProperty sp = (StreetProperty) prop;
                         sp.setHouseCount(0);
@@ -186,7 +229,7 @@ public class Player {
             }
         }
 
-        if (creditor != null) {
+        if (creditor != null && creditor != this) {
             for (PropertyTile prop : propsToTransfer) {
                 creditor.receivePropertyInternal(prop);
             }
@@ -194,6 +237,118 @@ public class Player {
                 creditor.addMoney(remainingMoney);
             }
         }
+    }
+
+    public synchronized boolean isLiving() {
+        return this.status == PlayerStatus.ACTIVE || this.status == PlayerStatus.IN_JAIL;
+    }
+
+    public synchronized boolean isGhost() {
+        return this.status == PlayerStatus.GHOST;
+    }
+
+    public synchronized void moveGhost(int steps) {
+        setPosition(this.position + steps);
+    }
+
+    public synchronized void reviveFromGhost(int cashAmount) {
+        this.status = PlayerStatus.ACTIVE;
+        if (cashAmount > 0) {
+            this.money += cashAmount;
+        }
+        this.nemesisId = null;
+        this.grudgePoints = 0;
+        this.consecutiveAfkTurns = 0;
+        this.turnsInJail = 0;
+        this.insolvent = false;
+        this.pendingBankruptcyCreditor = null;
+        clearDebt();
+    }
+
+    public synchronized String getNemesisId() {
+        return this.nemesisId;
+    }
+
+    public synchronized void setNemesisId(String nemesisId) {
+        this.nemesisId = nemesisId;
+    }
+
+    public synchronized int getGrudgePoints() {
+        return this.grudgePoints;
+    }
+
+    public synchronized void setGrudgePoints(int grudgePoints) {
+        this.grudgePoints = Math.max(0, Math.min(GHOST_MAX_GRUDGE, grudgePoints));
+    }
+
+    public synchronized void addGrudgePoints(int amount) {
+        if (amount > 0) {
+            this.grudgePoints = Math.min(GHOST_MAX_GRUDGE, this.grudgePoints + amount);
+        }
+    }
+
+    public synchronized boolean deductGrudgePoints(int amount) {
+        if (amount > 0 && this.grudgePoints >= amount) {
+            this.grudgePoints -= amount;
+            return true;
+        }
+        return false;
+    }
+
+    public synchronized PropertyTile.HauntEffect getGhostCursePreference() {
+        return this.ghostCursePreference == null
+                ? PropertyTile.HauntEffect.RENT_HALVED
+                : this.ghostCursePreference;
+    }
+
+    public synchronized void setGhostCursePreference(PropertyTile.HauntEffect effect) {
+        if (effect == null || effect == PropertyTile.HauntEffect.NONE) {
+            this.ghostCursePreference = PropertyTile.HauntEffect.RENT_HALVED;
+        } else {
+            this.ghostCursePreference = effect;
+        }
+    }
+
+    public synchronized String getLastHauntedByGhostId() {
+        return this.lastHauntedByGhostId;
+    }
+
+    public synchronized void setLastHauntedByGhostId(String lastHauntedByGhostId) {
+        this.lastHauntedByGhostId = lastHauntedByGhostId;
+    }
+
+    public synchronized int getConsecutiveAfkTurns() {
+        return this.consecutiveAfkTurns;
+    }
+
+    public synchronized void setConsecutiveAfkTurns(int consecutiveAfkTurns) {
+        this.consecutiveAfkTurns = Math.max(0, consecutiveAfkTurns);
+    }
+
+    public synchronized void incrementConsecutiveAfkTurns() {
+        this.consecutiveAfkTurns++;
+    }
+
+    public synchronized void resetConsecutiveAfkTurns() {
+        this.consecutiveAfkTurns = 0;
+    }
+
+    public synchronized void registerInsolvent(Player creditor) {
+        this.insolvent = true;
+        this.pendingBankruptcyCreditor = creditor;
+    }
+
+    public synchronized boolean isInsolvent() {
+        return this.insolvent;
+    }
+
+    public synchronized Player getPendingBankruptcyCreditor() {
+        return this.pendingBankruptcyCreditor;
+    }
+
+    public synchronized void clearInsolvent() {
+        this.insolvent = false;
+        this.pendingBankruptcyCreditor = null;
     }
 
     public synchronized int getRailroadCount() {

@@ -2,6 +2,8 @@ package server.service;
 
 import engine.GameEngine;
 import model.GameRoom;
+import model.Player;
+import model.PlayerStatus;
 import model.RoomStatus;
 
 import java.time.Instant;
@@ -101,7 +103,15 @@ public class RoomManagerService {
         engine.addEventListener(event -> {
             if (turnTimerService != null) {
                 GameEngine.EngineEvent.Type type = event.getType();
-                if (type == GameEngine.EngineEvent.Type.GAME_STARTED
+                if (type == GameEngine.EngineEvent.Type.ORDER_ROLL_STARTED
+                        || type == GameEngine.EngineEvent.Type.ORDER_ROLL_TIEBREAKER) {
+                    turnTimerService.startOrderRollTimer(newRoom.getId(), engine);
+                } else if (type == GameEngine.EngineEvent.Type.GHOST_INTERRUPT_OPENED) {
+                    turnTimerService.startGhostInterruptTimer(newRoom.getId(), newRoom.getTurnId(), engine);
+                } else if (type == GameEngine.EngineEvent.Type.DICE_ROLLED) {
+                    turnTimerService.onDiceRolledPostInterruptCheck(newRoom.getId(), event.getTurnId(), engine);
+                } else if (type == GameEngine.EngineEvent.Type.GAME_STARTED
+                        || type == GameEngine.EngineEvent.Type.ORDER_ROLL_COMPLETED
                         || type == GameEngine.EngineEvent.Type.TURN_ENDED
                         || type == GameEngine.EngineEvent.Type.EXTRA_ROLL_GRANTED
                         || type == GameEngine.EngineEvent.Type.HUMAN_CONTROL_RECLAIMED) {
@@ -162,6 +172,31 @@ public class RoomManagerService {
 
     public List<GameRoom> getAllRooms() {
         return Collections.unmodifiableList(new ArrayList<>(activeRooms.values()));
+    }
+
+    /**
+     * Tìm phòng chơi mà userId đang tham gia và chưa kết thúc/phá sản (1 Active Room Limit).
+     */
+    public GameRoom findActiveRoomForUser(String userId) {
+        if (userId == null || userId.isBlank()) {
+            return null;
+        }
+        for (GameRoom room : activeRooms.values()) {
+            if (room == null) {
+                continue;
+            }
+            synchronized (room) {
+                if (room.getStatus() == RoomStatus.FINISHED) {
+                    continue;
+                }
+                for (Player p : room.getPlayers()) {
+                    if (userId.equals(p.getId()) && p.getStatus() != PlayerStatus.BANKRUPT) {
+                        return room;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     public long getTurnDeadlineEpochMs(String roomId) {

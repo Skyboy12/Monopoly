@@ -26,7 +26,7 @@ public class StimulusDayEvent extends GameEvent {
             return;
         }
         for (Player player : room.getPlayers()) {
-            if (player.getStatus() != PlayerStatus.BANKRUPT) {
+            if (player.isLiving()) {
                 player.addMoney(STIMULUS_AMOUNT);
             }
         }

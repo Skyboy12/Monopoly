@@ -71,7 +71,7 @@ public class TaxTile extends Tile {
 
     @Override
     public void onLand(Player player, GameRoom room) {
-        if (player == null || isFrozen()) {
+        if (player == null || isFrozen() || player.isGhost()) {
             return;
         }
 
@@ -84,6 +84,8 @@ public class TaxTile extends Tile {
         } else {
             if (player.getMoney() + player.getLiquidationValue() >= dynamicTax) {
                 player.registerDebt(dynamicTax, null, false);
+            } else if (room != null && room.isEngineManaged()) {
+                player.registerInsolvent(null);
             } else {
                 if (room != null && player.getMoney() > 0) {
                     room.addJackpot(player.getMoney());

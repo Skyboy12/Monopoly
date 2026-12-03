@@ -6,5 +6,6 @@ package model;
 public enum PlayerStatus {
     ACTIVE,
     IN_JAIL,
+    GHOST,
     BANKRUPT
 }

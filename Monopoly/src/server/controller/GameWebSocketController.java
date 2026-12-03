@@ -485,6 +485,88 @@ public class GameWebSocketController {
     }
 
     /**
+     * Endpoint: /app/room/{roomId}/order-roll
+     */
+    public GameMessage handleOrderRoll(String roomId, String playerId, GameEngine engine) {
+        if (engine == null) {
+            return buildError(roomId, playerId, 0, "ENGINE_NOT_FOUND", "Không tìm thấy GameEngine.");
+        }
+        ActionResult result = engine.submitOrderRoll(roomId, playerId, "ORDER-" + UUID.randomUUID(), true);
+        if (!result.isSuccess()) {
+            return buildError(roomId, playerId, 0, result.getCode(), result.getMessage());
+        }
+        int orderRollRound = engine.getOrderRollRound();
+        GameRoom room = engine.getRoom();
+        synchronized (room) {
+            return new GameMessage("ORDER_ROLL_SUBMITTED", playerId, room.getId(), room.getTurnId(),
+                    "{\"playerId\":\"" + SimpleJson.escape(playerId) + "\",\"round\":" + orderRollRound + "}");
+        }
+    }
+
+    /**
+     * Endpoint: /app/room/{roomId}/ghost-nudge-dice
+     */
+    public GameMessage handleGhostNudgeDice(String roomId, String playerId, int turnId, int delta, GameEngine engine) {
+        if (engine == null) {
+            return buildError(roomId, playerId, turnId, "ENGINE_NOT_FOUND", "Không tìm thấy GameEngine.");
+        }
+        ActionResult result = engine.ghostNudgeDice(roomId, playerId, turnId, delta, "NUDGE-" + UUID.randomUUID(), true);
+        if (!result.isSuccess()) {
+            return buildError(roomId, playerId, turnId, result.getCode(), result.getMessage());
+        }
+        GameRoom room = engine.getRoom();
+        synchronized (room) {
+            return new GameMessage("GHOST_DICE_MANIPULATED", playerId, room.getId(), room.getTurnId(),
+                    "{\"ghostId\":\"" + SimpleJson.escape(playerId) + "\",\"delta\":" + delta + "}");
+        }
+    }
+
+    /**
+     * Endpoint: /app/room/{roomId}/ghost-pass-interrupt
+     */
+    public GameMessage handleGhostPassInterrupt(String roomId, String playerId, int turnId, GameEngine engine) {
+        if (engine == null) {
+            return buildError(roomId, playerId, turnId, "ENGINE_NOT_FOUND", "Không tìm thấy GameEngine.");
+        }
+        ActionResult result = engine.ghostPassInterrupt(roomId, playerId, turnId, "GPASS-" + UUID.randomUUID(), true);
+        if (!result.isSuccess()) {
+            return buildError(roomId, playerId, turnId, result.getCode(), result.getMessage());
+        }
+        GameRoom room = engine.getRoom();
+        synchronized (room) {
+            return new GameMessage("GHOST_INTERRUPT_PASSED", playerId, room.getId(), room.getTurnId(),
+                    "{\"ghostId\":\"" + SimpleJson.escape(playerId) + "\",\"turnId\":" + turnId + "}");
+        }
+    }
+
+    /**
+     * Endpoint: /app/room/{roomId}/ghost-select-curse
+     */
+    public GameMessage handleGhostSelectCurse(String roomId, String playerId, String effectName, GameEngine engine) {
+        if (engine == null) {
+            return buildError(roomId, playerId, 0, "ENGINE_NOT_FOUND", "Không tìm thấy GameEngine.");
+        }
+        if (effectName == null || effectName.isBlank()) {
+            return buildError(roomId, playerId, 0, "INVALID_CURSE_EFFECT", "Thiếu hiệu ứng lời nguyền.");
+        }
+        PropertyTile.HauntEffect effect;
+        try {
+            effect = PropertyTile.HauntEffect.valueOf(effectName.trim().toUpperCase(java.util.Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            return buildError(roomId, playerId, 0, "INVALID_CURSE_EFFECT", "Hiệu ứng lời nguyền không hợp lệ.");
+        }
+        ActionResult result = engine.selectGhostCurse(roomId, playerId, effect, "CURSE-" + UUID.randomUUID(), true);
+        if (!result.isSuccess()) {
+            return buildError(roomId, playerId, 0, result.getCode(), result.getMessage());
+        }
+        GameRoom room = engine.getRoom();
+        synchronized (room) {
+            return new GameMessage("GHOST_CURSE_SELECTED", playerId, room.getId(), room.getTurnId(),
+                    "{\"ghostId\":\"" + SimpleJson.escape(playerId) + "\",\"effect\":\"" + effect.name() + "\"}");
+        }
+    }
+
+    /**
      * Tạo bản chụp trạng thái phòng chơi (Snapshot DTO JSON) để đồng bộ cho toàn bộ Client hoặc khi Reconnect.
      */
     public GameMessage buildSnapshotMessage(GameEngine engine) {
@@ -534,6 +616,8 @@ public class GameWebSocketController {
         int upgradeTileIndex = engine.getUpgradeableTileIndex();
         int buyoutTileIndex = engine.getBuyoutTileIndex();
         boolean upgradedThisTurn = engine.isUpgradedThisTurn();
+        GameEngine.OrderRollSnapshot orderRollSnap = engine.getOrderRollSnapshot();
+        GameEngine.GhostInterruptSnapshot ghostInterruptSnap = engine.getGhostInterruptSnapshot();
         GameRoom room = engine.getRoom();
         synchronized (room) {
             String resolvedHostId = hostId;
@@ -578,8 +662,14 @@ public class GameWebSocketController {
                 String debtCreditorIdJson = (p.getPendingCreditor() != null)
                         ? "\"" + SimpleJson.escape(p.getPendingCreditor().getId()) + "\""
                         : "null";
+                String nemesisIdJson = (p.getNemesisId() != null && !p.getNemesisId().isBlank())
+                        ? "\"" + SimpleJson.escape(p.getNemesisId()) + "\""
+                        : "null";
+                String cursePref = (p.getGhostCursePreference() != null)
+                        ? p.getGhostCursePreference().name()
+                        : PropertyTile.HauntEffect.RENT_HALVED.name();
                 playersJson.append(String.format(
-                        "{\"id\":\"%s\",\"name\":\"%s\",\"money\":%d,\"position\":%d,\"status\":\"%s\",\"turnsInJail\":%d,\"rentShieldActive\":%b,\"ownedCount\":%d,\"isBot\":%b,\"debt\":%d,\"debtCreditorId\":%s,\"ownedTiles\":%s,\"items\":%s}",
+                        "{\"id\":\"%s\",\"name\":\"%s\",\"money\":%d,\"position\":%d,\"status\":\"%s\",\"turnsInJail\":%d,\"rentShieldActive\":%b,\"ownedCount\":%d,\"isBot\":%b,\"debt\":%d,\"debtCreditorId\":%s,\"nemesisId\":%s,\"grudgePoints\":%d,\"ghostCursePreference\":\"%s\",\"consecutiveAfkTurns\":%d,\"ownedTiles\":%s,\"items\":%s}",
                         SimpleJson.escape(p.getId()),
                         SimpleJson.escape(p.getName()),
                         p.getMoney(),
@@ -591,6 +681,10 @@ public class GameWebSocketController {
                         p.isBot(),
                         p.getPendingDebt(),
                         debtCreditorIdJson,
+                        nemesisIdJson,
+                        p.getGrudgePoints(),
+                        SimpleJson.escape(cursePref),
+                        p.getConsecutiveAfkTurns(),
                         ownedTilesJson,
                         itemsJson
                 ));
@@ -627,6 +721,17 @@ public class GameWebSocketController {
                         && !prop.isMortgaged()
                         && !tile.isFrozen()) {
                     rent = prop.calculateRent(room) * Math.max(1, room.getRentMultiplier());
+                    if (prop.isRentHalvedByHaunt()) {
+                        rent = rent / 2;
+                    }
+                }
+                String hauntedByGhostIdJson = "null";
+                String hauntEffectName = PropertyTile.HauntEffect.NONE.name();
+                int hauntTurnsRemaining = 0;
+                if (tile instanceof PropertyTile prop && prop.isHaunted()) {
+                    hauntedByGhostIdJson = "\"" + SimpleJson.escape(prop.getHauntedByGhostId()) + "\"";
+                    hauntEffectName = prop.getHauntEffect().name();
+                    hauntTurnsRemaining = prop.getHauntTurnsRemaining();
                 }
                 int baseRent = 0;
                 String rentTableJson = "[]";
@@ -653,13 +758,16 @@ public class GameWebSocketController {
                 int taxAmount = (tile instanceof TaxTile tax) ? tax.calculateTax(taxRefPlayer, room) : 0;
 
                 tilesJson.append(String.format(
-                        "{\"index\":%d,\"name\":\"%s\",\"type\":\"%s\",\"price\":%d,\"ownerId\":%s,\"frozen\":%b,\"houseCount\":%d,\"hasHotel\":%b,\"upgradeLevel\":%d,\"buyoutPrice\":%d,\"mortgaged\":%b,\"buildingCost\":%d,\"colorGroup\":%s,\"rent\":%d,\"baseRent\":%d,\"rentTable\":%s,\"taxAmount\":%d}",
+                        "{\"index\":%d,\"name\":\"%s\",\"type\":\"%s\",\"price\":%d,\"ownerId\":%s,\"frozen\":%b,\"hauntedByGhostId\":%s,\"hauntEffect\":\"%s\",\"hauntTurnsRemaining\":%d,\"houseCount\":%d,\"hasHotel\":%b,\"upgradeLevel\":%d,\"buyoutPrice\":%d,\"mortgaged\":%b,\"buildingCost\":%d,\"colorGroup\":%s,\"rent\":%d,\"baseRent\":%d,\"rentTable\":%s,\"taxAmount\":%d}",
                         tile.getIndex(),
                         SimpleJson.escape(tile.getName()),
                         tileType,
                         price,
                         ownerIdJson,
                         tile.isFrozen(),
+                        hauntedByGhostIdJson,
+                        SimpleJson.escape(hauntEffectName),
+                        hauntTurnsRemaining,
                         houseCount,
                         hasHotel,
                         upgradeLevel,
@@ -742,8 +850,17 @@ public class GameWebSocketController {
             Integer forcedDice = room.getForcedDiceValue();
             String forcedDiceJson = (forcedDice == null) ? "null" : String.valueOf(forcedDice);
 
+            String orderRollJson = buildOrderRollJson(orderRollSnap, safeDeadline);
+            String ghostInterruptJson = buildGhostInterruptJson(ghostInterruptSnap, safeDeadline);
+            int effectiveTimeoutSeconds = Math.max(1, turnTimeoutSeconds);
+            if ("AWAITING_GHOST_INTERRUPT".equals(actionPhaseName) && ghostInterruptSnap != null) {
+                effectiveTimeoutSeconds = ghostInterruptSnap.getTimeoutSeconds();
+            } else if ("ORDER_ROLLING".equals(phaseName) && orderRollSnap != null) {
+                effectiveTimeoutSeconds = orderRollSnap.getTimeoutSeconds();
+            }
+
             String payload = String.format(
-                    "{\"roomId\":\"%s\",\"roomName\":\"%s\",\"hostId\":\"%s\",\"roomStatus\":\"%s\",\"maxPlayers\":%d,\"turnId\":%d,\"maxTurns\":%d,\"phase\":\"%s\",\"actionPhase\":\"%s\",\"botControl\":%b,\"currentPlayerId\":\"%s\",\"turnDeadlineEpochMs\":%d,\"serverTimeEpochMs\":%d,\"turnTimeoutSeconds\":%d,\"rentMultiplier\":%d,\"jackpotPool\":%d,\"forcedDiceValue\":%s,\"upgradeTileIndex\":%d,\"buyoutTileIndex\":%d,\"upgradedThisTurn\":%b,\"winnerId\":\"%s\",\"winReason\":\"%s\",\"winReasonLabel\":\"%s\",\"activeEvents\":%s,\"lastDice\":%s,\"players\":%s,\"tiles\":%s,\"logs\":%s,\"timeline\":%s}",
+                    "{\"roomId\":\"%s\",\"roomName\":\"%s\",\"hostId\":\"%s\",\"roomStatus\":\"%s\",\"maxPlayers\":%d,\"turnId\":%d,\"maxTurns\":%d,\"phase\":\"%s\",\"actionPhase\":\"%s\",\"botControl\":%b,\"currentPlayerId\":\"%s\",\"turnDeadlineEpochMs\":%d,\"serverTimeEpochMs\":%d,\"turnTimeoutSeconds\":%d,\"rentMultiplier\":%d,\"jackpotPool\":%d,\"forcedDiceValue\":%s,\"upgradeTileIndex\":%d,\"buyoutTileIndex\":%d,\"upgradedThisTurn\":%b,\"winnerId\":\"%s\",\"winReason\":\"%s\",\"winReasonLabel\":\"%s\",\"orderRoll\":%s,\"ghostInterrupt\":%s,\"activeEvents\":%s,\"lastDice\":%s,\"players\":%s,\"tiles\":%s,\"logs\":%s,\"timeline\":%s}",
                     SimpleJson.escape(room.getId()),
                     SimpleJson.escape(room.getName()),
                     SimpleJson.escape(resolvedHostId == null ? "" : resolvedHostId),
@@ -757,7 +874,7 @@ public class GameWebSocketController {
                     SimpleJson.escape(current != null ? current.getId() : ""),
                     safeDeadline,
                     serverTimeEpochMs,
-                    Math.max(1, turnTimeoutSeconds),
+                    effectiveTimeoutSeconds,
                     room.getRentMultiplier(),
                     room.getJackpotPool(),
                     forcedDiceJson,
@@ -767,6 +884,8 @@ public class GameWebSocketController {
                     SimpleJson.escape(room.getWinnerId()),
                     SimpleJson.escape(room.getWinReason()),
                     SimpleJson.escape(room.getWinReasonLabel()),
+                    orderRollJson,
+                    ghostInterruptJson,
                     activeEventsJson,
                     lastDiceJson,
                     playersJson,
@@ -776,6 +895,54 @@ public class GameWebSocketController {
             );
             return new GameMessage("GAME_STATE_SNAPSHOT", "SERVER", room.getId(), room.getTurnId(), payload);
         }
+    }
+
+    private static String buildOrderRollJson(GameEngine.OrderRollSnapshot snap, long deadlineEpochMs) {
+        if (snap == null) {
+            return "null";
+        }
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("round", snap.getRound());
+        root.put("timeoutSeconds", snap.getTimeoutSeconds());
+        root.put("deadlineEpochMs", deadlineEpochMs);
+        root.put("activePlayerIds", snap.getActivePlayerIds());
+        java.util.List<Map<String, Object>> entryList = new java.util.ArrayList<>();
+        for (GameEngine.OrderRollEntry e : snap.getEntries()) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("playerId", e.getPlayerId());
+            row.put("rolled", e.isRolled());
+            row.put("dice1", e.getDice1());
+            row.put("dice2", e.getDice2());
+            row.put("bonus", e.getBonus());
+            row.put("penalty", e.getPenalty());
+            row.put("finalScore", e.getFinalScore());
+            row.put("autoRolled", e.isAutoRolled());
+            row.put("rolledSeq", e.getRolledSeq());
+            row.put("tied", e.isTied());
+            entryList.add(row);
+        }
+        root.put("entries", entryList);
+        return SimpleJson.stringify(root);
+    }
+
+    private static String buildGhostInterruptJson(GameEngine.GhostInterruptSnapshot snap, long deadlineEpochMs) {
+        if (snap == null) {
+            return "null";
+        }
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("turnId", snap.getTurnId());
+        root.put("rollerId", snap.getRollerId());
+        root.put("dice1", snap.getDice1());
+        root.put("dice2", snap.getDice2());
+        root.put("total", snap.getTotal());
+        root.put("fromPosition", snap.getFromPosition());
+        root.put("canDecrease", snap.isCanDecrease());
+        root.put("canIncrease", snap.isCanIncrease());
+        root.put("timeoutSeconds", snap.getTimeoutSeconds());
+        root.put("deadlineEpochMs", deadlineEpochMs);
+        root.put("eligibleGhostIds", snap.getEligibleGhostIds());
+        root.put("passedGhostIds", snap.getPassedGhostIds());
+        return SimpleJson.stringify(root);
     }
 
     private static String resolveTileType(Tile tile) {

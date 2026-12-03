@@ -14,6 +14,7 @@ import server.persistence.UserAccount;
 import server.persistence.UserRepository;
 import server.security.CloudflareOriginFilter;
 import server.security.JwtTokenProvider;
+import server.security.SessionManager;
 import server.service.RoomManagerService;
 
 import java.io.BufferedInputStream;
@@ -79,7 +80,10 @@ public class ApiGatewayServer {
         this.authController = authController;
         this.roomController = roomController;
         this.wsController = wsController;
-        this.stompBroker = new WebSocketStompBroker(jwtTokenProvider, roomManagerService, wsController);
+        SessionManager sessionManager = authController.getSessionManager();
+        this.stompBroker = new WebSocketStompBroker(jwtTokenProvider, roomManagerService, wsController, sessionManager);
+        this.authController.setOnSessionReplaced(userId ->
+                this.stompBroker.kickUserSessions(userId, "Tài khoản đã đăng nhập ở tab hoặc thiết bị khác."));
         this.boundPort = config.getPort();
     }
 
@@ -126,6 +130,18 @@ public class ApiGatewayServer {
             });
             this.running = true;
 
+            this.stompBroker.setEngineBroadcastManaged(true);
+            this.stompBroker.setSnapshotEnqueueCallback(roomId -> {
+                ExecutorService pool = this.broadcastPool;
+                if (pool != null && !pool.isShutdown() && running) {
+                    pool.execute(() -> {
+                        if (running) {
+                            stompBroker.broadcastRoomSnapshot(roomId);
+                        }
+                    });
+                }
+            });
+
             registerEngineSnapshotHook();
 
             this.acceptThread = new Thread(this::acceptLoop, "monopoly-gateway-accept");
@@ -142,6 +158,7 @@ public class ApiGatewayServer {
             }
             running = false;
             roomManagerService.setGlobalEngineEventListener(null);
+            stompBroker.setSnapshotEnqueueCallback(null);
 
             if (serverSocket != null) {
                 try {
@@ -205,38 +222,18 @@ public class ApiGatewayServer {
             }
             GameEngine.EngineEvent.Type type = event.getType();
             Map<String, String> data = event.getData();
-            boolean isAutoShield = (type == GameEngine.EngineEvent.Type.ITEM_USED
-                    && "true".equalsIgnoreCase(data.get("auto")));
-            boolean isSpecialEvent = (type == GameEngine.EngineEvent.Type.SPECIAL_EVENT_TRIGGERED);
-            boolean isAlwaysBroadcastEvent = (type == GameEngine.EngineEvent.Type.DEBT_PENDING
-                    || type == GameEngine.EngineEvent.Type.DEBT_SETTLED
-                    || type == GameEngine.EngineEvent.Type.PLAYER_BANKRUPT
-                    || type == GameEngine.EngineEvent.Type.RENT_PAID
-                    || type == GameEngine.EngineEvent.Type.TAX_PAID
-                    || type == GameEngine.EngineEvent.Type.JACKPOT_CLAIMED
-                    || type == GameEngine.EngineEvent.Type.CARD_DRAWN
-                    || type == GameEngine.EngineEvent.Type.GAME_FINISHED);
-            if (WebSocketStompBroker.isDirectCommandInProgress()
-                    && !isAutoShield
-                    && !isSpecialEvent
-                    && !isAlwaysBroadcastEvent) {
-                return;
-            }
-            if (type != GameEngine.EngineEvent.Type.TURN_TIMED_OUT
-                    && type != GameEngine.EngineEvent.Type.BOT_TAKEOVER
-                    && type != GameEngine.EngineEvent.Type.DICE_ROLLED
-                    && type != GameEngine.EngineEvent.Type.PROPERTY_BOUGHT
-                    && type != GameEngine.EngineEvent.Type.PROPERTY_BOUGHT_OUT
-                    && type != GameEngine.EngineEvent.Type.PROPERTY_SOLD
-                    && type != GameEngine.EngineEvent.Type.PROPERTY_UPGRADED
-                    && type != GameEngine.EngineEvent.Type.ITEM_USED
-                    && type != GameEngine.EngineEvent.Type.BAIL_PAID
-                    && type != GameEngine.EngineEvent.Type.SPECIAL_EVENT_TRIGGERED
-                    && type != GameEngine.EngineEvent.Type.EXTRA_ROLL_GRANTED
-                    && type != GameEngine.EngineEvent.Type.TURN_ENDED
-                    && type != GameEngine.EngineEvent.Type.GAME_FINISHED
-                    && !isAlwaysBroadcastEvent) {
-                return;
+            String roomId = room.getId();
+            String playerId = event.getPlayerId() != null ? event.getPlayerId() : "";
+            int turnId = event.getTurnId();
+            String actorName = resolveRoomPlayerName(room, playerId);
+            GameEngine engineRef = roomManagerService.getEngine(roomId);
+            boolean actorIsBot = "true".equalsIgnoreCase(data.get("bot"))
+                    || isActorBotOrControlled(room, engineRef, playerId);
+
+            // 1. Ghi log đồng bộ ngay khi Engine phát sự kiện để id phản ánh đúng thứ tự nhân quả tuyệt đối
+            String syncLog = buildChronologicalLogMessage(room, type, data, playerId, actorName, actorIsBot, turnId);
+            if (syncLog != null && !syncLog.isBlank()) {
+                roomManagerService.appendRoomLog(roomId, syncLog);
             }
 
             ExecutorService pool = this.broadcastPool;
@@ -244,483 +241,851 @@ public class ApiGatewayServer {
                 return;
             }
 
-            String roomId = room.getId();
-            String playerId = event.getPlayerId() != null ? event.getPlayerId() : "";
-            int turnId = event.getTurnId();
-            String actorName = resolveRoomPlayerName(room, playerId);
-
+            // 2. Phát sự kiện WS + snapshot qua single-threaded broadcastPool theo đúng thứ tự FIFO
             pool.execute(() -> {
                 if (!running) {
                     return;
                 }
-                switch (type) {
-                    case TURN_TIMED_OUT -> {
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                actorName + " hết giờ lượt #" + turnId + " — Bot đang tiếp quản!"
-                        );
-                        GameEngine engine = roomManagerService.getEngine(roomId);
-                        String actionPhase = (engine != null) ? engine.getEffectivePhase().name() : "AWAITING_ROLL";
-                        int currentTurnId;
-                        synchronized (room) {
-                            currentTurnId = room.getTurnId();
-                        }
-                        String payload = String.format(
-                                "{\"playerId\":\"%s\",\"playerName\":\"%s\",\"reason\":\"TIMEOUT\",\"turnId\":%d,\"actionPhase\":\"%s\"}",
-                                SimpleJson.escape(playerId),
-                                SimpleJson.escape(actorName),
-                                turnId,
-                                SimpleJson.escape(actionPhase)
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "TURN_TIMED_OUT", playerId, roomId, turnId, payload
-                        ));
-                        if (currentTurnId == turnId) {
-                            stompBroker.broadcastRoomSnapshot(roomId);
-                        }
-                    }
-                    case BOT_TAKEOVER -> {
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                "[Bot] Tiếp quản lượt của " + actorName + "."
-                        );
-                        GameEngine engine = roomManagerService.getEngine(roomId);
-                        String actionPhase = (engine != null) ? engine.getEffectivePhase().name() : "AWAITING_ROLL";
-                        String payload = String.format(
-                                "{\"playerId\":\"%s\",\"playerName\":\"%s\",\"turnId\":%d,\"actionPhase\":\"%s\"}",
-                                SimpleJson.escape(playerId),
-                                SimpleJson.escape(actorName),
-                                turnId,
-                                SimpleJson.escape(actionPhase)
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "BOT_TAKEOVER", playerId, roomId, turnId, payload
-                        ));
-                    }
-                    case DICE_ROLLED -> {
-                        int d1 = parseIntSafe(data.get("dice1"), 0);
-                        int d2 = parseIntSafe(data.get("dice2"), 0);
-                        int total = parseIntSafe(data.get("total"), d1 + d2);
-                        int fromPosition = parseIntSafe(data.get("fromPosition"), 0);
-                        int newPosition = parseIntSafe(data.get("newPosition"), 0);
-                        int finalPosition = newPosition;
-                        String landingTileName = "";
-                        GameEngine engine = roomManagerService.getEngine(roomId);
-                        // Lấy phase ngoài synchronized (room) để tránh đảo ngược thứ tự khóa engine -> room.
-                        String enginePhase = (engine != null) ? engine.getEffectivePhase().name() : "AWAITING_DECISION";
-                        String phase = "AWAITING_DECISION";
-                        synchronized (room) {
-                            Player p = findPlayerInRoom(room, playerId);
-                            if (p != null) {
-                                finalPosition = p.getPosition();
-                            }
-                            model.tile.Tile landedTile = room.getBoard().getTile(newPosition);
-                            if (landedTile != null && landedTile.getName() != null) {
-                                landingTileName = landedTile.getName();
-                            }
-                            if (room.getTurnId() == turnId) {
-                                phase = enginePhase;
-                            }
-                        }
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                String.format(Locale.US, "[Bot] %s gieo được %d + %d = %d -> Ô #%d%s",
-                                        actorName, d1, d2, total, newPosition,
-                                        landingTileName.isEmpty() ? "" : (" " + landingTileName))
-                        );
-                        String payload = String.format(
-                                "{\"bot\":true,\"code\":\"BOT_ROLL\",\"playerId\":\"%s\",\"dice1\":%d,\"dice2\":%d,\"total\":%d,\"fromPosition\":%d,\"newPosition\":%d,\"finalPosition\":%d,\"phase\":\"%s\",\"currentTurnId\":%d}",
-                                SimpleJson.escape(playerId), d1, d2, total, fromPosition, newPosition, finalPosition, SimpleJson.escape(phase), turnId
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "DICE_ROLLED", playerId, roomId, turnId, payload
-                        ));
-                        stompBroker.broadcastRoomSnapshot(roomId);
-                    }
-                    case PROPERTY_BOUGHT -> {
-                        int tileIndex = parseIntSafe(data.get("tileIndex"), -1);
-                        String tileName = data.getOrDefault("tile", "");
-                        int price = parseIntSafe(data.get("price"), 0);
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                String.format(Locale.US, "[Bot] %s đã mua %s với giá $%,d.", actorName, tileName, price)
-                        );
-                        String payload = String.format(
-                                "{\"bot\":true,\"ownerId\":\"%s\",\"tileIndex\":%d,\"tileName\":\"%s\",\"price\":%d}",
-                                SimpleJson.escape(playerId),
-                                tileIndex,
-                                SimpleJson.escape(tileName),
-                                price
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "PROPERTY_BOUGHT", playerId, roomId, turnId, payload
-                        ));
-                        stompBroker.broadcastRoomSnapshot(roomId);
-                    }
-                    case PROPERTY_BOUGHT_OUT -> {
-                        int tileIndex = parseIntSafe(data.get("tileIndex"), -1);
-                        String tileName = data.getOrDefault("tileName", "");
-                        int price = parseIntSafe(data.get("price"), 0);
-                        String previousOwnerId = data.getOrDefault("previousOwnerId", "");
-                        String prevName = previousOwnerId.isEmpty() ? "đối thủ" : resolveRoomPlayerName(room, previousOwnerId);
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                String.format(Locale.US, "[Bot] %s đã mua đứt %s từ %s với giá $%,d!",
-                                        actorName, tileName, prevName, price)
-                        );
-                        String payload = String.format(
-                                "{\"bot\":true,\"ownerId\":\"%s\",\"previousOwnerId\":\"%s\",\"tileIndex\":%d,\"tileName\":\"%s\",\"price\":%d}",
-                                SimpleJson.escape(playerId),
-                                SimpleJson.escape(previousOwnerId),
-                                tileIndex,
-                                SimpleJson.escape(tileName),
-                                price
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "PROPERTY_BOUGHT_OUT", playerId, roomId, turnId, payload
-                        ));
-                        stompBroker.broadcastRoomSnapshot(roomId);
-                    }
-                    case DEBT_PENDING -> {
-                        int amount = parseIntSafe(data.get("amount"), 0);
-                        String creditorId = data.getOrDefault("creditorId", "");
-                        int liquidationValue = parseIntSafe(data.get("liquidationValue"), 0);
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                String.format(Locale.US, "%s đang nợ $%,d và cần bán tài sản để thanh toán.", actorName, amount)
-                        );
-                        String creditorJson = creditorId.isEmpty() ? "null" : ("\"" + SimpleJson.escape(creditorId) + "\"");
-                        String payload = String.format(
-                                "{\"playerId\":\"%s\",\"amount\":%d,\"creditorId\":%s,\"liquidationValue\":%d}",
-                                SimpleJson.escape(playerId), amount, creditorJson, liquidationValue
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "DEBT_PENDING", playerId, roomId, turnId, payload
-                        ));
-                    }
-                    case PROPERTY_SOLD -> {
-                        int tileIndex = parseIntSafe(data.get("tileIndex"), -1);
-                        String tileName = data.getOrDefault("tileName", "");
-                        int refund = parseIntSafe(data.get("refund"), 0);
-                        int remainingDebt = parseIntSafe(data.get("remainingDebt"), 0);
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                String.format(Locale.US, "%s đã bán %s thu về $%,d.", actorName, tileName, refund)
-                        );
-                        String payload = String.format(
-                                "{\"sellerId\":\"%s\",\"tileIndex\":%d,\"tileName\":\"%s\",\"refund\":%d,\"remainingDebt\":%d}",
-                                SimpleJson.escape(playerId), tileIndex, SimpleJson.escape(tileName), refund, remainingDebt
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "PROPERTY_SOLD", playerId, roomId, turnId, payload
-                        ));
-                        stompBroker.broadcastRoomSnapshot(roomId);
-                    }
-                    case DEBT_SETTLED -> {
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                String.format(Locale.US, "%s đã thanh toán xong khoản nợ.", actorName)
-                        );
-                        String payload = String.format(
-                                "{\"playerId\":\"%s\"}",
-                                SimpleJson.escape(playerId)
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "DEBT_SETTLED", playerId, roomId, turnId, payload
-                        ));
-                    }
-                    case PLAYER_BANKRUPT -> {
-                        String creditorId = data.getOrDefault("creditorId", "");
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                String.format(Locale.US, "%s đã phá sản!", actorName)
-                        );
-                        String creditorJson = creditorId.isEmpty() ? "null" : ("\"" + SimpleJson.escape(creditorId) + "\"");
-                        String payload = String.format(
-                                "{\"playerId\":\"%s\",\"creditorId\":%s}",
-                                SimpleJson.escape(playerId), creditorJson
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "PLAYER_BANKRUPT", playerId, roomId, turnId, payload
-                        ));
-                    }
-                    case RENT_PAID -> {
-                        int amount = parseIntSafe(data.get("amount"), 0);
-                        String ownerId = data.getOrDefault("ownerId", "");
-                        String tileName = data.getOrDefault("tileName", "");
-                        String ownerName = ownerId.isEmpty() ? "chủ đất" : resolveRoomPlayerName(room, ownerId);
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                String.format(Locale.US, "%s trả $%,d tiền thuê %s cho %s.",
-                                        actorName, amount, tileName, ownerName)
-                        );
-                        String payload = String.format(
-                                "{\"payerId\":\"%s\",\"ownerId\":\"%s\",\"tileName\":\"%s\",\"amount\":%d}",
-                                SimpleJson.escape(playerId), SimpleJson.escape(ownerId), SimpleJson.escape(tileName), amount
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "RENT_PAID", playerId, roomId, turnId, payload
-                        ));
-                    }
-                    case TAX_PAID -> {
-                        int amount = parseIntSafe(data.get("amount"), 0);
-                        int jackpotPool = parseIntSafe(data.get("jackpotPool"), model.GameRoom.BASE_JACKPOT_POOL);
-                        String tileName = data.getOrDefault("tileName", "thuế");
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                String.format(Locale.US, "%s nộp $%,d tiền %s (Quỹ Độc Đắc: $%,d).",
-                                        actorName, amount, tileName, jackpotPool)
-                        );
-                        String payload = String.format(
-                                "{\"playerId\":\"%s\",\"tileName\":\"%s\",\"amount\":%d,\"jackpotPool\":%d}",
-                                SimpleJson.escape(playerId), SimpleJson.escape(tileName), amount, jackpotPool
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "TAX_PAID", playerId, roomId, turnId, payload
-                        ));
-                    }
-                    case JACKPOT_CLAIMED -> {
-                        int amount = parseIntSafe(data.get("amount"), 0);
-                        int jackpotPool = parseIntSafe(data.get("jackpotPool"), model.GameRoom.BASE_JACKPOT_POOL);
-                        String tileName = data.getOrDefault("tileName", "Quỹ Độc Đắc");
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                String.format(Locale.US, "%s trúng %s, nhận thưởng $%,d!", actorName, tileName, amount)
-                        );
-                        String payload = String.format(
-                                "{\"playerId\":\"%s\",\"tileName\":\"%s\",\"amount\":%d,\"jackpotPool\":%d}",
-                                SimpleJson.escape(playerId), SimpleJson.escape(tileName), amount, jackpotPool
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "JACKPOT_CLAIMED", playerId, roomId, turnId, payload
-                        ));
-                    }
-                    case CARD_DRAWN -> {
-                        String deck = data.getOrDefault("deck", "");
-                        String description = data.getOrDefault("description", "Thẻ sự kiện");
-                        int moneyDelta = parseIntSafe(data.get("moneyDelta"), 0);
-                        String deckLabel = "CHANCE".equals(deck)
-                                ? "Cơ hội"
-                                : ("COMMUNITY_CHEST".equals(deck) ? "Khí vận" : "Thẻ");
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                String.format(Locale.US, "%s rút thẻ %s: %s", actorName, deckLabel, description)
-                        );
-                        String payload = String.format(
-                                "{\"playerId\":\"%s\",\"deck\":\"%s\",\"title\":\"%s\",\"description\":\"%s\",\"moneyDelta\":%d}",
-                                SimpleJson.escape(playerId),
-                                SimpleJson.escape(deck),
-                                SimpleJson.escape(deckLabel),
-                                SimpleJson.escape(description),
-                                moneyDelta
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "CARD_DRAWN", playerId, roomId, turnId, payload
-                        ));
-                    }
-                    case PROPERTY_UPGRADED -> {
-                        int tileIndex = parseIntSafe(data.get("tileIndex"), -1);
-                        String tileName = data.getOrDefault("tileName", "");
-                        String tileType = data.getOrDefault("tileType", "STREET");
-                        int cost = parseIntSafe(data.get("cost"), 0);
-                        int houseCount = parseIntSafe(data.get("houseCount"), 0);
-                        int upgradeLevel = parseIntSafe(data.get("upgradeLevel"), 0);
-                        boolean hasHotel = Boolean.parseBoolean(data.getOrDefault("hasHotel", "false"));
-                        String levelLabel = "RAILROAD".equals(tileType)
-                                ? ("ga cấp " + upgradeLevel)
-                                : (hasHotel ? "khách sạn" : ("nhà cấp " + houseCount));
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                String.format(Locale.US, "[Bot] %s đã nâng cấp %s lên %s ($%,d).",
-                                        actorName, tileName, levelLabel, cost)
-                        );
-                        String payload = String.format(
-                                "{\"bot\":true,\"tileIndex\":%d,\"tileName\":\"%s\",\"tileType\":\"%s\",\"cost\":%d,\"ownerId\":\"%s\",\"houseCount\":%d,\"hasHotel\":%b,\"upgradeLevel\":%d}",
-                                tileIndex,
-                                SimpleJson.escape(tileName),
-                                SimpleJson.escape(tileType),
-                                cost,
-                                SimpleJson.escape(playerId),
-                                houseCount,
-                                hasHotel,
-                                upgradeLevel
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "PROPERTY_UPGRADED", playerId, roomId, turnId, payload
-                        ));
-                        stompBroker.broadcastRoomSnapshot(roomId);
-                    }
-                    case ITEM_USED -> {
-                        String itemId = data.getOrDefault("itemId", "");
-                        String itemName = data.getOrDefault("itemName", itemId);
-                        boolean auto = "true".equalsIgnoreCase(data.get("auto"));
-                        String targetPlayerId = data.get("targetPlayerId");
-                        Integer targetTileIndex = data.containsKey("targetTileIndex")
-                                ? parseIntSafe(data.get("targetTileIndex"), -1) : null;
-                        Integer desiredDiceValue = data.containsKey("desiredDiceValue")
-                                ? parseIntSafe(data.get("desiredDiceValue"), -1) : null;
-                        Integer tileIndex = data.containsKey("tileIndex")
-                                ? parseIntSafe(data.get("tileIndex"), -1) : null;
-
-                        if (auto) {
-                            String shieldTileName = "ô đất";
-                            if (tileIndex != null && tileIndex >= 0) {
-                                synchronized (room) {
-                                    model.tile.Tile t = room.getBoard().getTile(tileIndex);
-                                    if (t != null && t.getName() != null && !t.getName().isBlank()) {
-                                        shieldTileName = t.getName();
-                                    }
-                                }
-                            }
-                            roomManagerService.appendRoomLog(
-                                    roomId,
-                                    String.format("%s tự động kích hoạt %s, miễn tiền thuê tại %s.",
-                                            actorName, itemName, shieldTileName)
-                            );
-                        } else {
-                            roomManagerService.appendRoomLog(
-                                    roomId,
-                                    String.format("[Bot] %s đã kích hoạt vật phẩm %s.", actorName, itemName)
-                            );
-                        }
-
-                        java.util.Map<String, Object> payloadMap = new java.util.LinkedHashMap<>();
-                        payloadMap.put("itemId", itemId);
-                        payloadMap.put("itemName", itemName);
-                        payloadMap.put("actorId", playerId);
-                        payloadMap.put("auto", auto);
-                        payloadMap.put("targetPlayerId", targetPlayerId);
-                        payloadMap.put("targetTileIndex", targetTileIndex);
-                        payloadMap.put("desiredDiceValue", desiredDiceValue);
-                        payloadMap.put("tileIndex", tileIndex);
-                        payloadMap.put("bot", !auto);
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "ITEM_USED", playerId, roomId, turnId, SimpleJson.stringify(payloadMap)
-                        ));
-                    }
-                    case BAIL_PAID -> {
-                        int amount = parseIntSafe(data.get("amount"), model.Player.BAIL_AMOUNT);
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                String.format(Locale.US, "[Bot] %s đã nộp $%,d bảo lãnh ra tù.", actorName, amount)
-                        );
-                        String payload = String.format(
-                                "{\"bot\":true,\"playerId\":\"%s\",\"amount\":%d}",
-                                SimpleJson.escape(playerId),
-                                amount
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "BAIL_PAID", playerId, roomId, turnId, payload
-                        ));
-                        stompBroker.broadcastRoomSnapshot(roomId);
-                    }
-                    case SPECIAL_EVENT_TRIGGERED -> {
-                        String eventId = data.getOrDefault("eventId", "");
-                        String eventName = data.getOrDefault("eventName", eventId);
-                        String description = data.getOrDefault("description", "");
-                        int durationTurns = parseIntSafe(data.get("durationTurns"), 1);
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                String.format("Sự kiện đặc biệt: %s — %s", eventName, description)
-                        );
-                        String payload = String.format(
-                                "{\"eventId\":\"%s\",\"eventName\":\"%s\",\"description\":\"%s\",\"durationTurns\":%d}",
-                                SimpleJson.escape(eventId),
-                                SimpleJson.escape(eventName),
-                                SimpleJson.escape(description),
-                                durationTurns
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "SPECIAL_EVENT_TRIGGERED", "SERVER", roomId, turnId, payload
-                        ));
-                        stompBroker.broadcastRoomSnapshot(roomId);
-                    }
-                    case EXTRA_ROLL_GRANTED -> {
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                "[Bot] " + actorName + " gieo đôi và được tung thêm lượt!"
-                        );
-                        GameEngine engine = roomManagerService.getEngine(roomId);
-                        String phase = (engine != null) ? engine.getEffectivePhase().name() : "AWAITING_ROLL";
-                        String roomStatus;
-                        int currentTurnId;
-                        synchronized (room) {
-                            roomStatus = room.getStatus().name();
-                            currentTurnId = room.getTurnId();
-                        }
-                        String payload = String.format(
-                                "{\"code\":\"EXTRA_ROLL\",\"previousPlayerId\":\"%s\",\"currentPlayerId\":\"%s\",\"newTurnId\":%d,\"phase\":\"%s\",\"roomStatus\":\"%s\"}",
-                                SimpleJson.escape(playerId),
-                                SimpleJson.escape(playerId),
-                                currentTurnId,
-                                SimpleJson.escape(phase),
-                                SimpleJson.escape(roomStatus)
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "TURN_CHANGED", playerId, roomId, currentTurnId, payload
-                        ));
-                        stompBroker.broadcastRoomSnapshot(roomId);
-                    }
-                    case TURN_ENDED -> {
-                        String nextPlayerId = data.getOrDefault("nextPlayerId", "");
-                        int nextTurnId = parseIntSafe(data.get("nextTurnId"), turnId + 1);
-                        String nextName = resolveRoomPlayerName(room, nextPlayerId);
-                        roomManagerService.appendRoomLog(
-                                roomId,
-                                String.format("[Bot] Chuyển lượt sang %s (Turn #%d).", nextName, nextTurnId)
-                        );
-                        GameEngine engine = roomManagerService.getEngine(roomId);
-                        String phase = (engine != null) ? engine.getEffectivePhase().name() : "AWAITING_ROLL";
-                        String roomStatus;
-                        synchronized (room) {
-                            roomStatus = room.getStatus().name();
-                        }
-                        String payload = String.format(
-                                "{\"code\":\"OK\",\"previousPlayerId\":\"%s\",\"currentPlayerId\":\"%s\",\"newTurnId\":%d,\"phase\":\"%s\",\"roomStatus\":\"%s\"}",
-                                SimpleJson.escape(playerId),
-                                SimpleJson.escape(nextPlayerId),
-                                nextTurnId,
-                                SimpleJson.escape(phase),
-                                SimpleJson.escape(roomStatus)
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "TURN_CHANGED", playerId, roomId, nextTurnId, payload
-                        ));
-                        stompBroker.broadcastRoomSnapshot(roomId);
-                    }
-                    case GAME_FINISHED -> {
-                        String winnerId = data.getOrDefault("winnerId", "");
-                        String winReason = data.getOrDefault("winReason", "");
-                        String winReasonLabel = data.getOrDefault("winReasonLabel", "");
-                        String winnerName = winnerId.isEmpty() ? "" : resolveRoomPlayerName(room, winnerId);
-                        if (!winnerName.isEmpty() && !winReasonLabel.isEmpty()) {
-                            roomManagerService.appendRoomLog(
-                                    roomId,
-                                    String.format("Ván đấu kết thúc! %s chiến thắng (%s).", winnerName, winReasonLabel)
-                            );
-                        } else {
-                            roomManagerService.appendRoomLog(roomId, "Ván đấu đã kết thúc!");
-                        }
-                        recordFinishedMatchElo(room);
-                        String remainingPlayers = data.getOrDefault("remainingPlayers", "0");
-                        String senderId = playerId.isEmpty() ? "SERVER" : playerId;
-                        String payload = String.format(
-                                "{\"roomStatus\":\"FINISHED\",\"remainingPlayers\":\"%s\",\"winnerId\":\"%s\",\"winReason\":\"%s\",\"winReasonLabel\":\"%s\"}",
-                                SimpleJson.escape(remainingPlayers),
-                                SimpleJson.escape(winnerId),
-                                SimpleJson.escape(winReason),
-                                SimpleJson.escape(winReasonLabel)
-                        );
-                        stompBroker.broadcastToRoom(roomId, new GameMessage(
-                                "GAME_FINISHED", senderId, roomId, turnId, payload
-                        ));
-                        stompBroker.broadcastRoomSnapshot(roomId);
-                    }
-                    default -> {
-                    }
-                }
+                dispatchEngineEventBroadcast(room, type, data, playerId, actorName, actorIsBot, turnId);
             });
         });
+    }
+
+    private static boolean isActorBotOrControlled(GameRoom room, GameEngine engine, String playerId) {
+        if (engine != null && engine.isBotControlActive()) {
+            return true;
+        }
+        if (room != null && playerId != null && !playerId.isBlank()) {
+            synchronized (room) {
+                Player p = findPlayerInRoom(room, playerId);
+                return p != null && p.isBot();
+            }
+        }
+        return false;
+    }
+
+    private String buildChronologicalLogMessage(
+            GameRoom room,
+            GameEngine.EngineEvent.Type type,
+            Map<String, String> data,
+            String playerId,
+            String actorName,
+            boolean actorIsBot,
+            int turnId) {
+        String botPrefix = actorIsBot ? "[Bot] " : "";
+        return switch (type) {
+            case GAME_STARTED -> "Ván đấu đã bắt đầu!";
+            case ORDER_ROLL_STARTED -> {
+                int round = parseIntSafe(data.get("round"), 1);
+                int timeoutSec = parseIntSafe(data.get("timeoutSeconds"), GameEngine.ORDER_ROLL_TIMEOUT_SECONDS);
+                yield String.format(Locale.US,
+                        "Ván đấu bắt đầu — Tung xúc xắc quyết định thứ tự lượt (vòng %d, %ds)!",
+                        round, timeoutSec);
+            }
+            case ORDER_ROLL_SUBMITTED -> {
+                int d1 = parseIntSafe(data.get("dice1"), 0);
+                int d2 = parseIntSafe(data.get("dice2"), 0);
+                int bonus = parseIntSafe(data.get("bonus"), 0);
+                int penalty = parseIntSafe(data.get("penalty"), 0);
+                int finalScore = parseIntSafe(data.get("finalScore"), d1 + d2 + bonus + penalty);
+                boolean autoRolled = "true".equalsIgnoreCase(data.get("autoRolled"));
+                boolean isDouble = "true".equalsIgnoreCase(data.get("isDouble"));
+                if (autoRolled) {
+                    yield String.format(Locale.US,
+                            "%s hết giờ tung thứ tự -> hệ thống tự tung (%d + %d%s, phạt %d) = %d điểm.",
+                            actorName, d1, d2, bonus > 0 ? (" +" + bonus + " Đôi") : "", penalty, finalScore);
+                }
+                yield String.format(Locale.US,
+                        "%s tung thứ tự: %d + %d%s = %d điểm.",
+                        actorName, d1, d2, isDouble ? " (Đôi +10)" : "", finalScore);
+            }
+            case ORDER_ROLL_TIEBREAKER -> {
+                int round = parseIntSafe(data.get("round"), 2);
+                int timeoutSec = parseIntSafe(data.get("timeoutSeconds"), GameEngine.ORDER_ROLL_TIMEOUT_SECONDS);
+                yield String.format(Locale.US,
+                        "Hòa điểm thứ tự! Bắt đầu vòng phân định #%d (%ds).",
+                        round, timeoutSec);
+            }
+            case ORDER_ROLL_COMPLETED -> {
+                String firstId = data.getOrDefault("firstPlayerId", "");
+                String firstName = firstId.isEmpty() ? "" : resolveRoomPlayerName(room, firstId);
+                yield firstName.isEmpty()
+                        ? "Hoàn tất phân thứ tự lượt!"
+                        : String.format("Hoàn tất phân thứ tự lượt! %s đi đầu tiên.", firstName);
+            }
+            case TURN_TIMED_OUT -> actorName + " hết giờ lượt #" + turnId + " — Bot đang tiếp quản!";
+            case BOT_TAKEOVER -> "[Bot] Tiếp quản lượt của " + actorName + ".";
+            case DICE_ROLLED -> {
+                int d1 = parseIntSafe(data.get("dice1"), 0);
+                int d2 = parseIntSafe(data.get("dice2"), 0);
+                int total = parseIntSafe(data.get("total"), d1 + d2);
+                int fromPos = parseIntSafe(data.get("fromPosition"), 0);
+                int newPos = parseIntSafe(data.get("newPosition"), 0);
+                int finalPos = parseIntSafe(data.get("finalPosition"), newPos);
+                boolean isGhost = "true".equalsIgnoreCase(data.get("isGhost"));
+                String fromName = resolveEventTileName(room, data.get("fromTileName"), fromPos);
+                String toName = resolveEventTileName(room, data.get("toTileName"), newPos);
+                String finalName = resolveEventTileName(room, data.get("finalTileName"), finalPos);
+                StringBuilder route = new StringBuilder();
+                route.append('#').append(fromPos).append(' ').append(fromName)
+                        .append(" → #").append(newPos).append(' ').append(toName);
+                if (finalPos != newPos) {
+                    route.append(" → #").append(finalPos).append(' ').append(finalName);
+                }
+                String ghostTag = isGhost ? " (Bóng ma)" : "";
+                yield String.format(Locale.US, "%s%s%s gieo %d + %d = %d (%s)",
+                        botPrefix, actorName, ghostTag, d1, d2, total, route);
+            }
+            case PROPERTY_BOUGHT -> {
+                String tileName = data.getOrDefault("tile", "tài sản");
+                int price = parseIntSafe(data.get("price"), 0);
+                yield String.format(Locale.US, "%s%s đã mua %s với giá $%,d.",
+                        botPrefix, actorName, tileName, price);
+            }
+            case PROPERTY_BOUGHT_OUT -> {
+                String tileName = data.getOrDefault("tileName", "ô đất");
+                int price = parseIntSafe(data.get("price"), 0);
+                String previousOwnerId = data.getOrDefault("previousOwnerId", "");
+                String prevName = previousOwnerId.isEmpty() ? "đối thủ" : resolveRoomPlayerName(room, previousOwnerId);
+                yield String.format(Locale.US, "%s%s đã mua đứt %s từ %s với giá $%,d!",
+                        botPrefix, actorName, tileName, prevName, price);
+            }
+            case PROPERTY_SOLD -> {
+                String tileName = data.getOrDefault("tileName", "tài sản");
+                int refund = parseIntSafe(data.get("refund"), 0);
+                yield String.format(Locale.US, "%s%s đã bán %s thu về $%,d.",
+                        botPrefix, actorName, tileName, refund);
+            }
+            case PROPERTY_UPGRADED -> {
+                String tileName = data.getOrDefault("tileName", "ô đất");
+                String tileType = data.getOrDefault("tileType", "STREET");
+                int cost = parseIntSafe(data.get("cost"), 0);
+                int houseCount = parseIntSafe(data.get("houseCount"), 0);
+                int upgradeLevel = parseIntSafe(data.get("upgradeLevel"), 0);
+                boolean hasHotel = Boolean.parseBoolean(data.getOrDefault("hasHotel", "false"));
+                String levelLabel = "RAILROAD".equals(tileType)
+                        ? ("ga cấp " + upgradeLevel)
+                        : (hasHotel ? "khách sạn" : ("nhà cấp " + houseCount));
+                yield String.format(Locale.US, "%s%s đã nâng cấp %s lên %s ($%,d).",
+                        botPrefix, actorName, tileName, levelLabel, cost);
+            }
+            case ITEM_USED -> {
+                String itemName = data.getOrDefault("itemName", data.getOrDefault("itemId", "vật phẩm"));
+                boolean auto = "true".equalsIgnoreCase(data.get("auto"));
+                if (auto) {
+                    int tileIdx = parseIntSafe(data.get("tileIndex"), -1);
+                    String shieldTileName = (tileIdx >= 0) ? resolveEventTileName(room, null, tileIdx) : "ô đất";
+                    yield String.format("%s tự động kích hoạt %s, miễn tiền thuê tại %s.",
+                            actorName, itemName, shieldTileName);
+                }
+                yield String.format("%s%s đã kích hoạt vật phẩm %s.", botPrefix, actorName, itemName);
+            }
+            case BAIL_PAID -> {
+                int amount = parseIntSafe(data.get("amount"), model.Player.BAIL_AMOUNT);
+                yield String.format(Locale.US, "%s%s đã nộp $%,d bảo lãnh ra tù.", botPrefix, actorName, amount);
+            }
+            case RENT_PAID -> {
+                int amount = parseIntSafe(data.get("amount"), 0);
+                String ownerId = data.getOrDefault("ownerId", "");
+                String tileName = data.getOrDefault("tileName", "ô đất");
+                String ownerName = ownerId.isEmpty() ? "chủ đất" : resolveRoomPlayerName(room, ownerId);
+                yield String.format(Locale.US, "%s trả $%,d tiền thuê %s cho %s.",
+                        actorName, amount, tileName, ownerName);
+            }
+            case TAX_PAID -> {
+                int amount = parseIntSafe(data.get("amount"), 0);
+                int jackpotPool = parseIntSafe(data.get("jackpotPool"), model.GameRoom.BASE_JACKPOT_POOL);
+                String tileName = data.getOrDefault("tileName", "thuế");
+                yield String.format(Locale.US, "%s nộp $%,d tiền %s (Quỹ Độc Đắc: $%,d).",
+                        actorName, amount, tileName, jackpotPool);
+            }
+            case JACKPOT_CLAIMED -> {
+                int amount = parseIntSafe(data.get("amount"), 0);
+                String tileName = data.getOrDefault("tileName", "Quỹ Độc Đắc");
+                yield String.format(Locale.US, "%s trúng %s, nhận thưởng $%,d!", actorName, tileName, amount);
+            }
+            case CARD_DRAWN -> {
+                String deck = data.getOrDefault("deck", "");
+                String description = data.getOrDefault("description", "Thẻ sự kiện");
+                String deckLabel = "CHANCE".equals(deck)
+                        ? "Cơ hội"
+                        : ("COMMUNITY_CHEST".equals(deck) ? "Khí vận" : "Thẻ");
+                yield String.format(Locale.US, "%s rút thẻ %s: %s", actorName, deckLabel, description);
+            }
+            case DEBT_PENDING -> {
+                int amount = parseIntSafe(data.get("amount"), 0);
+                yield String.format(Locale.US, "%s đang nợ $%,d và cần bán tài sản để thanh toán.", actorName, amount);
+            }
+            case DEBT_SETTLED -> String.format(Locale.US, "%s đã thanh toán xong khoản nợ.", actorName);
+            case PLAYER_BANKRUPT -> {
+                boolean becameGhost = "true".equalsIgnoreCase(data.get("becameGhost"));
+                String nemesisId = data.getOrDefault("nemesisId", "");
+                String nemesisName = nemesisId.isEmpty() ? "" : resolveRoomPlayerName(room, nemesisId);
+                if (becameGhost) {
+                    yield String.format("👻 %s phá sản và hóa thành Bóng ma Báo thù%s!",
+                            actorName, nemesisName.isEmpty() ? "" : (" (Kẻ thù: " + nemesisName + ")"));
+                }
+                yield String.format("%s đã phá sản!", actorName);
+            }
+            case PLAYER_SURRENDERED -> {
+                String reason = data.getOrDefault("reason", "");
+                String afkTurns = data.getOrDefault("afkTurns", "10");
+                if ("AFK_LIMIT".equals(reason)) {
+                    yield String.format("%s bị xử thua do AFK %s lượt liên tiếp!", actorName, afkTurns);
+                }
+                yield String.format("%s đã đầu hàng!", actorName);
+            }
+            case TILE_HAUNTED -> {
+                String tileName = data.getOrDefault("tileName", "ô đất");
+                String ownerId = data.getOrDefault("ownerId", "");
+                String ownerName = ownerId.isEmpty() ? "đối thủ" : resolveRoomPlayerName(room, ownerId);
+                String effect = data.getOrDefault("effect", "RENT_HALVED");
+                int turns = parseIntSafe(data.get("turns"), 2);
+                String effectLabel = "NO_UPGRADE".equals(effect) ? "Khóa nâng cấp" : "Giảm 50% thuê";
+                yield String.format(Locale.US, "%s👻 %s ám %s của %s (%s, %d lượt)!",
+                        botPrefix, actorName, tileName, ownerName, effectLabel, turns);
+            }
+            case GHOST_CURSE_SELECTED -> {
+                String effect = data.getOrDefault("effect", "RENT_HALVED");
+                String effectLabel = "NO_UPGRADE".equals(effect) ? "Khóa nâng cấp nhà" : "Giảm 50% tiền thuê";
+                yield String.format("%s👻 %s chọn lời nguyền: %s.", botPrefix, actorName, effectLabel);
+            }
+            case GHOST_INTERRUPT_OPENED -> {
+                String rollerId = data.getOrDefault("rollerId", "");
+                String rollerName = rollerId.isEmpty() ? "người chơi" : resolveRoomPlayerName(room, rollerId);
+                int d1 = parseIntSafe(data.get("dice1"), 0);
+                int d2 = parseIntSafe(data.get("dice2"), 0);
+                int total = parseIntSafe(data.get("total"), d1 + d2);
+                int timeoutSec = parseIntSafe(data.get("timeoutSeconds"), GameEngine.GHOST_INTERRUPT_TIMEOUT_SECONDS);
+                yield String.format(Locale.US, "👻 Cửa sổ Bóng ma can thiệp xúc xắc của %s (%d + %d = %d, %ds)!",
+                        rollerName, d1, d2, total, timeoutSec);
+            }
+            case GHOST_DICE_MANIPULATED -> {
+                String rollerId = data.getOrDefault("rollerId", "");
+                String rollerName = rollerId.isEmpty() ? "người chơi" : resolveRoomPlayerName(room, rollerId);
+                int delta = parseIntSafe(data.get("delta"), 0);
+                int oldTotal = parseIntSafe(data.get("oldTotal"), 0);
+                int newTotal = parseIntSafe(data.get("newTotal"), 0);
+                int grudgeRem = parseIntSafe(data.get("grudgeRemaining"), 0);
+                String deltaStr = delta > 0 ? ("+" + delta) : String.valueOf(delta);
+                yield String.format(Locale.US, "%s👻 %s bẻ xúc xắc của %s (%s): %d → %d (còn %d Oán hận).",
+                        botPrefix, actorName, rollerName, deltaStr, oldTotal, newTotal, grudgeRem);
+            }
+            case GHOST_REVIVED -> {
+                String victimId = data.getOrDefault("victimId", "");
+                String victimName = victimId.isEmpty() ? "đối thủ" : resolveRoomPlayerName(room, victimId);
+                int cashAwarded = parseIntSafe(data.get("cashAwarded"), 0);
+                int propsAwarded = parseIntSafe(data.get("propertiesAwarded"), 0);
+                yield String.format(Locale.US, "✨ %s hồi sinh từ Bóng ma nhờ %s phá sản! Nhận $%,d và %d đất.",
+                        actorName, victimName, cashAwarded, propsAwarded);
+            }
+            case GHOST_GRUDGE_GAINED -> {
+                int delta = parseIntSafe(data.get("delta"), 1);
+                int grudge = parseIntSafe(data.get("grudgePoints"), 0);
+                yield String.format(Locale.US, "👻 %s nhận +%d Oán hận (%d/%d).",
+                        actorName, delta, grudge, model.Player.GHOST_MAX_GRUDGE);
+            }
+            case SPECIAL_EVENT_TRIGGERED -> {
+                String eventName = data.getOrDefault("eventName", data.getOrDefault("eventId", "Sự kiện"));
+                String description = data.getOrDefault("description", "");
+                yield String.format("Sự kiện đặc biệt: %s — %s", eventName, description);
+            }
+            case EXTRA_ROLL_GRANTED -> botPrefix + actorName + " gieo đôi và được tung thêm lượt!";
+            case TURN_ENDED -> {
+                String nextPlayerId = data.getOrDefault("nextPlayerId", "");
+                int nextTurnId = parseIntSafe(data.get("nextTurnId"), turnId + 1);
+                String nextName = resolveRoomPlayerName(room, nextPlayerId);
+                yield String.format(Locale.US, "Chuyển lượt sang %s (Turn #%d).", nextName, nextTurnId);
+            }
+            case GAME_FINISHED -> {
+                String winnerId = data.getOrDefault("winnerId", "");
+                String winReasonLabel = data.getOrDefault("winReasonLabel", "");
+                String winnerName = winnerId.isEmpty() ? "" : resolveRoomPlayerName(room, winnerId);
+                yield (!winnerName.isEmpty() && !winReasonLabel.isEmpty())
+                        ? String.format("Ván đấu kết thúc! %s chiến thắng (%s).", winnerName, winReasonLabel)
+                        : "Ván đấu đã kết thúc!";
+            }
+            default -> null;
+        };
+    }
+
+    private void dispatchEngineEventBroadcast(
+            GameRoom room,
+            GameEngine.EngineEvent.Type type,
+            Map<String, String> data,
+            String playerId,
+            String actorName,
+            boolean actorIsBot,
+            int turnId) {
+        String roomId = room.getId();
+        switch (type) {
+            case GAME_STARTED -> stompBroker.broadcastRoomSnapshot(roomId);
+            case ORDER_ROLL_STARTED -> {
+                Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                payload.put("round", parseIntSafe(data.get("round"), 1));
+                payload.put("timeoutSeconds", parseIntSafe(data.get("timeoutSeconds"), GameEngine.ORDER_ROLL_TIMEOUT_SECONDS));
+                payload.put("activePlayerIds", splitCsvList(data.get("activePlayerIds")));
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "ORDER_ROLL_STARTED", "SERVER", roomId, turnId, SimpleJson.stringify(payload)
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case ORDER_ROLL_SUBMITTED -> {
+                Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                payload.put("playerId", playerId);
+                payload.put("playerName", actorName);
+                payload.put("round", parseIntSafe(data.get("round"), 1));
+                payload.put("dice1", parseIntSafe(data.get("dice1"), 0));
+                payload.put("dice2", parseIntSafe(data.get("dice2"), 0));
+                payload.put("bonus", parseIntSafe(data.get("bonus"), 0));
+                payload.put("penalty", parseIntSafe(data.get("penalty"), 0));
+                payload.put("finalScore", parseIntSafe(data.get("finalScore"), 0));
+                payload.put("autoRolled", "true".equalsIgnoreCase(data.get("autoRolled")));
+                payload.put("isDouble", "true".equalsIgnoreCase(data.get("isDouble")));
+                payload.put("rolledSeq", parseLongSafe(data.get("rolledSeq"), 0L));
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "ORDER_ROLL_SUBMITTED", playerId, roomId, turnId, SimpleJson.stringify(payload)
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case ORDER_ROLL_TIEBREAKER -> {
+                java.util.List<String> tiedIds = splitCsvList(data.get("tiedPlayerIds"));
+                Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                payload.put("round", parseIntSafe(data.get("round"), 2));
+                payload.put("timeoutSeconds", parseIntSafe(data.get("timeoutSeconds"), GameEngine.ORDER_ROLL_TIMEOUT_SECONDS));
+                payload.put("tiedPlayerIds", tiedIds);
+                payload.put("activePlayerIds", tiedIds);
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "ORDER_ROLL_TIEBREAKER", "SERVER", roomId, turnId, SimpleJson.stringify(payload)
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case ORDER_ROLL_COMPLETED -> {
+                String firstId = data.getOrDefault("firstPlayerId", "");
+                Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                payload.put("round", parseIntSafe(data.get("round"), 1));
+                payload.put("order", splitCsvList(data.get("order")));
+                payload.put("firstPlayerId", firstId);
+                payload.put("firstPlayerName", firstId.isEmpty() ? "" : resolveRoomPlayerName(room, firstId));
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "ORDER_ROLL_COMPLETED", firstId.isEmpty() ? "SERVER" : firstId, roomId, turnId, SimpleJson.stringify(payload)
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case TURN_TIMED_OUT -> {
+                GameEngine engine = roomManagerService.getEngine(roomId);
+                String actionPhase = (engine != null) ? engine.getEffectivePhase().name() : "AWAITING_ROLL";
+                int currentTurnId;
+                synchronized (room) {
+                    currentTurnId = room.getTurnId();
+                }
+                String payload = String.format(
+                        "{\"playerId\":\"%s\",\"playerName\":\"%s\",\"reason\":\"TIMEOUT\",\"turnId\":%d,\"actionPhase\":\"%s\"}",
+                        SimpleJson.escape(playerId),
+                        SimpleJson.escape(actorName),
+                        turnId,
+                        SimpleJson.escape(actionPhase)
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "TURN_TIMED_OUT", playerId, roomId, turnId, payload
+                ));
+                if (currentTurnId == turnId) {
+                    stompBroker.broadcastRoomSnapshot(roomId);
+                }
+            }
+            case BOT_TAKEOVER -> {
+                GameEngine engine = roomManagerService.getEngine(roomId);
+                String actionPhase = (engine != null) ? engine.getEffectivePhase().name() : "AWAITING_ROLL";
+                String payload = String.format(
+                        "{\"playerId\":\"%s\",\"playerName\":\"%s\",\"turnId\":%d,\"actionPhase\":\"%s\"}",
+                        SimpleJson.escape(playerId),
+                        SimpleJson.escape(actorName),
+                        turnId,
+                        SimpleJson.escape(actionPhase)
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "BOT_TAKEOVER", playerId, roomId, turnId, payload
+                ));
+            }
+            case DICE_ROLLED -> {
+                int d1 = parseIntSafe(data.get("dice1"), 0);
+                int d2 = parseIntSafe(data.get("dice2"), 0);
+                int total = parseIntSafe(data.get("total"), d1 + d2);
+                int fromPosition = parseIntSafe(data.get("fromPosition"), 0);
+                int newPosition = parseIntSafe(data.get("newPosition"), 0);
+                int finalPosition = parseIntSafe(data.get("finalPosition"), newPosition);
+                boolean isGhost = "true".equalsIgnoreCase(data.get("isGhost"));
+                String fromTileName = resolveEventTileName(room, data.get("fromTileName"), fromPosition);
+                String toTileName = resolveEventTileName(room, data.get("toTileName"), newPosition);
+                String finalTileName = resolveEventTileName(room, data.get("finalTileName"), finalPosition);
+                GameEngine engine = roomManagerService.getEngine(roomId);
+                String enginePhase = (engine != null) ? engine.getEffectivePhase().name() : "AWAITING_DECISION";
+                String phase = "AWAITING_DECISION";
+                int playerMoney = 0;
+                synchronized (room) {
+                    Player p = findPlayerInRoom(room, playerId);
+                    if (p != null) {
+                        finalPosition = p.getPosition();
+                        playerMoney = p.getMoney();
+                        finalTileName = resolveEventTileName(room, null, finalPosition);
+                    }
+                    if (room.getTurnId() == turnId) {
+                        phase = enginePhase;
+                    }
+                }
+                Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                payload.put("bot", actorIsBot);
+                payload.put("isGhost", isGhost);
+                payload.put("code", isGhost ? "GHOST_MOVED" : (actorIsBot ? "BOT_ROLL" : "OK"));
+                payload.put("playerId", playerId);
+                payload.put("playerName", actorName);
+                payload.put("dice1", d1);
+                payload.put("dice2", d2);
+                payload.put("total", total);
+                payload.put("fromPosition", fromPosition);
+                payload.put("fromTileName", fromTileName);
+                payload.put("newPosition", newPosition);
+                payload.put("toTileName", toTileName);
+                payload.put("finalPosition", finalPosition);
+                payload.put("finalTileName", finalTileName);
+                payload.put("playerMoney", playerMoney);
+                payload.put("phase", phase);
+                payload.put("currentTurnId", turnId);
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "DICE_ROLLED", playerId, roomId, turnId, SimpleJson.stringify(payload)
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case PROPERTY_BOUGHT -> {
+                int tileIndex = parseIntSafe(data.get("tileIndex"), -1);
+                String tileName = data.getOrDefault("tile", "");
+                int price = parseIntSafe(data.get("price"), 0);
+                String payload = String.format(
+                        "{\"bot\":%b,\"ownerId\":\"%s\",\"tileIndex\":%d,\"tileName\":\"%s\",\"price\":%d}",
+                        actorIsBot,
+                        SimpleJson.escape(playerId),
+                        tileIndex,
+                        SimpleJson.escape(tileName),
+                        price
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "PROPERTY_BOUGHT", playerId, roomId, turnId, payload
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case PROPERTY_BOUGHT_OUT -> {
+                int tileIndex = parseIntSafe(data.get("tileIndex"), -1);
+                String tileName = data.getOrDefault("tileName", "");
+                int price = parseIntSafe(data.get("price"), 0);
+                String previousOwnerId = data.getOrDefault("previousOwnerId", "");
+                String payload = String.format(
+                        "{\"bot\":%b,\"ownerId\":\"%s\",\"previousOwnerId\":\"%s\",\"tileIndex\":%d,\"tileName\":\"%s\",\"price\":%d}",
+                        actorIsBot,
+                        SimpleJson.escape(playerId),
+                        SimpleJson.escape(previousOwnerId),
+                        tileIndex,
+                        SimpleJson.escape(tileName),
+                        price
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "PROPERTY_BOUGHT_OUT", playerId, roomId, turnId, payload
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case DEBT_PENDING -> {
+                int amount = parseIntSafe(data.get("amount"), 0);
+                String creditorId = data.getOrDefault("creditorId", "");
+                int liquidationValue = parseIntSafe(data.get("liquidationValue"), 0);
+                String creditorJson = creditorId.isEmpty() ? "null" : ("\"" + SimpleJson.escape(creditorId) + "\"");
+                String payload = String.format(
+                        "{\"playerId\":\"%s\",\"amount\":%d,\"creditorId\":%s,\"liquidationValue\":%d}",
+                        SimpleJson.escape(playerId), amount, creditorJson, liquidationValue
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "DEBT_PENDING", playerId, roomId, turnId, payload
+                ));
+            }
+            case PROPERTY_SOLD -> {
+                int tileIndex = parseIntSafe(data.get("tileIndex"), -1);
+                String tileName = data.getOrDefault("tileName", "");
+                int refund = parseIntSafe(data.get("refund"), 0);
+                int remainingDebt = parseIntSafe(data.get("remainingDebt"), 0);
+                String payload = String.format(
+                        "{\"sellerId\":\"%s\",\"tileIndex\":%d,\"tileName\":\"%s\",\"refund\":%d,\"remainingDebt\":%d}",
+                        SimpleJson.escape(playerId), tileIndex, SimpleJson.escape(tileName), refund, remainingDebt
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "PROPERTY_SOLD", playerId, roomId, turnId, payload
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case DEBT_SETTLED -> {
+                String payload = String.format("{\"playerId\":\"%s\"}", SimpleJson.escape(playerId));
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "DEBT_SETTLED", playerId, roomId, turnId, payload
+                ));
+            }
+            case PLAYER_BANKRUPT -> {
+                String creditorId = data.getOrDefault("creditorId", "");
+                boolean becameGhost = "true".equalsIgnoreCase(data.get("becameGhost"));
+                String nemesisId = data.getOrDefault("nemesisId", "");
+                Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                payload.put("playerId", playerId);
+                payload.put("creditorId", creditorId.isEmpty() ? null : creditorId);
+                payload.put("becameGhost", becameGhost);
+                payload.put("nemesisId", nemesisId.isEmpty() ? null : nemesisId);
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "PLAYER_BANKRUPT", playerId, roomId, turnId, SimpleJson.stringify(payload)
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case PLAYER_SURRENDERED -> {
+                Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                payload.put("playerId", playerId);
+                payload.put("playerName", actorName);
+                String reason = data.getOrDefault("reason", "");
+                if (!reason.isEmpty()) {
+                    payload.put("reason", reason);
+                }
+                if (data.containsKey("afkTurns")) {
+                    payload.put("afkTurns", parseIntSafe(data.get("afkTurns"), 10));
+                }
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "PLAYER_SURRENDERED", playerId, roomId, turnId, SimpleJson.stringify(payload)
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case RENT_PAID -> {
+                int amount = parseIntSafe(data.get("amount"), 0);
+                String ownerId = data.getOrDefault("ownerId", "");
+                String tileName = data.getOrDefault("tileName", "");
+                String payload = String.format(
+                        "{\"payerId\":\"%s\",\"ownerId\":\"%s\",\"tileName\":\"%s\",\"amount\":%d}",
+                        SimpleJson.escape(playerId), SimpleJson.escape(ownerId), SimpleJson.escape(tileName), amount
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "RENT_PAID", playerId, roomId, turnId, payload
+                ));
+            }
+            case TAX_PAID -> {
+                int amount = parseIntSafe(data.get("amount"), 0);
+                int jackpotPool = parseIntSafe(data.get("jackpotPool"), model.GameRoom.BASE_JACKPOT_POOL);
+                String tileName = data.getOrDefault("tileName", "thuế");
+                String payload = String.format(
+                        "{\"playerId\":\"%s\",\"tileName\":\"%s\",\"amount\":%d,\"jackpotPool\":%d}",
+                        SimpleJson.escape(playerId), SimpleJson.escape(tileName), amount, jackpotPool
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "TAX_PAID", playerId, roomId, turnId, payload
+                ));
+            }
+            case JACKPOT_CLAIMED -> {
+                int amount = parseIntSafe(data.get("amount"), 0);
+                int jackpotPool = parseIntSafe(data.get("jackpotPool"), model.GameRoom.BASE_JACKPOT_POOL);
+                String tileName = data.getOrDefault("tileName", "Quỹ Độc Đắc");
+                String payload = String.format(
+                        "{\"playerId\":\"%s\",\"tileName\":\"%s\",\"amount\":%d,\"jackpotPool\":%d}",
+                        SimpleJson.escape(playerId), SimpleJson.escape(tileName), amount, jackpotPool
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "JACKPOT_CLAIMED", playerId, roomId, turnId, payload
+                ));
+            }
+            case CARD_DRAWN -> {
+                String deck = data.getOrDefault("deck", "");
+                String description = data.getOrDefault("description", "Thẻ sự kiện");
+                int moneyDelta = parseIntSafe(data.get("moneyDelta"), 0);
+                String deckLabel = "CHANCE".equals(deck)
+                        ? "Cơ hội"
+                        : ("COMMUNITY_CHEST".equals(deck) ? "Khí vận" : "Thẻ");
+                String payload = String.format(
+                        "{\"playerId\":\"%s\",\"deck\":\"%s\",\"title\":\"%s\",\"description\":\"%s\",\"moneyDelta\":%d}",
+                        SimpleJson.escape(playerId),
+                        SimpleJson.escape(deck),
+                        SimpleJson.escape(deckLabel),
+                        SimpleJson.escape(description),
+                        moneyDelta
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "CARD_DRAWN", playerId, roomId, turnId, payload
+                ));
+            }
+            case PROPERTY_UPGRADED -> {
+                int tileIndex = parseIntSafe(data.get("tileIndex"), -1);
+                String tileName = data.getOrDefault("tileName", "");
+                String tileType = data.getOrDefault("tileType", "STREET");
+                int cost = parseIntSafe(data.get("cost"), 0);
+                int houseCount = parseIntSafe(data.get("houseCount"), 0);
+                int upgradeLevel = parseIntSafe(data.get("upgradeLevel"), 0);
+                boolean hasHotel = Boolean.parseBoolean(data.getOrDefault("hasHotel", "false"));
+                String payload = String.format(
+                        "{\"bot\":%b,\"tileIndex\":%d,\"tileName\":\"%s\",\"tileType\":\"%s\",\"cost\":%d,\"ownerId\":\"%s\",\"houseCount\":%d,\"hasHotel\":%b,\"upgradeLevel\":%d}",
+                        actorIsBot,
+                        tileIndex,
+                        SimpleJson.escape(tileName),
+                        SimpleJson.escape(tileType),
+                        cost,
+                        SimpleJson.escape(playerId),
+                        houseCount,
+                        hasHotel,
+                        upgradeLevel
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "PROPERTY_UPGRADED", playerId, roomId, turnId, payload
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case ITEM_USED -> {
+                String itemId = data.getOrDefault("itemId", "");
+                String itemName = data.getOrDefault("itemName", itemId);
+                boolean auto = "true".equalsIgnoreCase(data.get("auto"));
+                String targetPlayerId = data.get("targetPlayerId");
+                Integer targetTileIndex = data.containsKey("targetTileIndex")
+                        ? parseIntSafe(data.get("targetTileIndex"), -1) : null;
+                Integer desiredDiceValue = data.containsKey("desiredDiceValue")
+                        ? parseIntSafe(data.get("desiredDiceValue"), -1) : null;
+                Integer tileIndex = data.containsKey("tileIndex")
+                        ? parseIntSafe(data.get("tileIndex"), -1) : null;
+
+                Map<String, Object> payloadMap = new java.util.LinkedHashMap<>();
+                payloadMap.put("itemId", itemId);
+                payloadMap.put("itemName", itemName);
+                payloadMap.put("actorId", playerId);
+                payloadMap.put("auto", auto);
+                payloadMap.put("targetPlayerId", targetPlayerId);
+                payloadMap.put("targetTileIndex", targetTileIndex);
+                payloadMap.put("desiredDiceValue", desiredDiceValue);
+                payloadMap.put("tileIndex", tileIndex);
+                payloadMap.put("bot", !auto && actorIsBot);
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "ITEM_USED", playerId, roomId, turnId, SimpleJson.stringify(payloadMap)
+                ));
+                if (!auto) {
+                    stompBroker.broadcastRoomSnapshot(roomId);
+                }
+            }
+            case BAIL_PAID -> {
+                int amount = parseIntSafe(data.get("amount"), model.Player.BAIL_AMOUNT);
+                String payload = String.format(
+                        "{\"bot\":%b,\"playerId\":\"%s\",\"amount\":%d}",
+                        actorIsBot,
+                        SimpleJson.escape(playerId),
+                        amount
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "BAIL_PAID", playerId, roomId, turnId, payload
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case TILE_HAUNTED -> {
+                String ownerId = data.getOrDefault("ownerId", "");
+                Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                payload.put("ghostId", data.getOrDefault("ghostId", playerId));
+                payload.put("ghostName", actorName);
+                payload.put("tileIndex", parseIntSafe(data.get("tileIndex"), -1));
+                payload.put("tileName", data.getOrDefault("tileName", ""));
+                payload.put("ownerId", ownerId);
+                payload.put("ownerName", ownerId.isEmpty() ? "" : resolveRoomPlayerName(room, ownerId));
+                payload.put("effect", data.getOrDefault("effect", "RENT_HALVED"));
+                payload.put("turns", parseIntSafe(data.get("turns"), 2));
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "TILE_HAUNTED", playerId, roomId, turnId, SimpleJson.stringify(payload)
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case GHOST_CURSE_SELECTED -> {
+                Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                payload.put("ghostId", data.getOrDefault("ghostId", playerId));
+                payload.put("effect", data.getOrDefault("effect", "RENT_HALVED"));
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "GHOST_CURSE_SELECTED", playerId, roomId, turnId, SimpleJson.stringify(payload)
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case GHOST_INTERRUPT_OPENED -> {
+                String rollerId = data.getOrDefault("rollerId", "");
+                Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                payload.put("turnId", turnId);
+                payload.put("rollerId", rollerId);
+                payload.put("rollerName", rollerId.isEmpty() ? "" : resolveRoomPlayerName(room, rollerId));
+                payload.put("dice1", parseIntSafe(data.get("dice1"), 0));
+                payload.put("dice2", parseIntSafe(data.get("dice2"), 0));
+                payload.put("total", parseIntSafe(data.get("total"), 0));
+                payload.put("fromPosition", parseIntSafe(data.get("fromPosition"), 0));
+                payload.put("eligibleGhostIds", splitCsvList(data.get("eligibleGhostIds")));
+                payload.put("timeoutSeconds", parseIntSafe(data.get("timeoutSeconds"), GameEngine.GHOST_INTERRUPT_TIMEOUT_SECONDS));
+                payload.put("canDecrease", "true".equalsIgnoreCase(data.get("canDecrease")));
+                payload.put("canIncrease", "true".equalsIgnoreCase(data.get("canIncrease")));
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "GHOST_INTERRUPT_OPENED", rollerId.isEmpty() ? playerId : rollerId, roomId, turnId, SimpleJson.stringify(payload)
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case GHOST_DICE_MANIPULATED -> {
+                String rollerId = data.getOrDefault("rollerId", "");
+                Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                payload.put("ghostId", data.getOrDefault("ghostId", playerId));
+                payload.put("ghostName", actorName);
+                payload.put("rollerId", rollerId);
+                payload.put("rollerName", rollerId.isEmpty() ? "" : resolveRoomPlayerName(room, rollerId));
+                payload.put("delta", parseIntSafe(data.get("delta"), 0));
+                payload.put("oldTotal", parseIntSafe(data.get("oldTotal"), 0));
+                payload.put("newTotal", parseIntSafe(data.get("newTotal"), 0));
+                payload.put("dice1", parseIntSafe(data.get("dice1"), 0));
+                payload.put("dice2", parseIntSafe(data.get("dice2"), 0));
+                payload.put("grudgeRemaining", parseIntSafe(data.get("grudgeRemaining"), 0));
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "GHOST_DICE_MANIPULATED", playerId, roomId, turnId, SimpleJson.stringify(payload)
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case GHOST_REVIVED -> {
+                String victimId = data.getOrDefault("victimId", "");
+                Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                payload.put("ghostId", data.getOrDefault("ghostId", playerId));
+                payload.put("ghostName", actorName);
+                payload.put("victimId", victimId);
+                payload.put("victimName", victimId.isEmpty() ? "" : resolveRoomPlayerName(room, victimId));
+                payload.put("cashAwarded", parseIntSafe(data.get("cashAwarded"), 0));
+                payload.put("propertiesAwarded", parseIntSafe(data.get("propertiesAwarded"), 0));
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "GHOST_REVIVED", playerId, roomId, turnId, SimpleJson.stringify(payload)
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case GHOST_GRUDGE_GAINED -> {
+                Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                payload.put("ghostId", playerId);
+                payload.put("grudgePoints", parseIntSafe(data.get("grudgePoints"), 0));
+                payload.put("delta", parseIntSafe(data.get("delta"), 1));
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "GHOST_GRUDGE_GAINED", playerId, roomId, turnId, SimpleJson.stringify(payload)
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case SPECIAL_EVENT_TRIGGERED -> {
+                String eventId = data.getOrDefault("eventId", "");
+                String eventName = data.getOrDefault("eventName", eventId);
+                String description = data.getOrDefault("description", "");
+                int durationTurns = parseIntSafe(data.get("durationTurns"), 1);
+                String payload = String.format(
+                        "{\"eventId\":\"%s\",\"eventName\":\"%s\",\"description\":\"%s\",\"durationTurns\":%d}",
+                        SimpleJson.escape(eventId),
+                        SimpleJson.escape(eventName),
+                        SimpleJson.escape(description),
+                        durationTurns
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "SPECIAL_EVENT_TRIGGERED", "SERVER", roomId, turnId, payload
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case EXTRA_ROLL_GRANTED -> {
+                GameEngine engine = roomManagerService.getEngine(roomId);
+                String phase = (engine != null) ? engine.getEffectivePhase().name() : "AWAITING_ROLL";
+                String roomStatus;
+                int currentTurnId;
+                synchronized (room) {
+                    roomStatus = room.getStatus().name();
+                    currentTurnId = room.getTurnId();
+                }
+                String payload = String.format(
+                        "{\"code\":\"EXTRA_ROLL\",\"previousPlayerId\":\"%s\",\"currentPlayerId\":\"%s\",\"newTurnId\":%d,\"phase\":\"%s\",\"roomStatus\":\"%s\"}",
+                        SimpleJson.escape(playerId),
+                        SimpleJson.escape(playerId),
+                        currentTurnId,
+                        SimpleJson.escape(phase),
+                        SimpleJson.escape(roomStatus)
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "TURN_CHANGED", playerId, roomId, currentTurnId, payload
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case TURN_ENDED -> {
+                String nextPlayerId = data.getOrDefault("nextPlayerId", "");
+                int nextTurnId = parseIntSafe(data.get("nextTurnId"), turnId + 1);
+                GameEngine engine = roomManagerService.getEngine(roomId);
+                String phase = (engine != null) ? engine.getEffectivePhase().name() : "AWAITING_ROLL";
+                String roomStatus;
+                synchronized (room) {
+                    roomStatus = room.getStatus().name();
+                }
+                String payload = String.format(
+                        "{\"code\":\"OK\",\"previousPlayerId\":\"%s\",\"currentPlayerId\":\"%s\",\"newTurnId\":%d,\"phase\":\"%s\",\"roomStatus\":\"%s\"}",
+                        SimpleJson.escape(playerId),
+                        SimpleJson.escape(nextPlayerId),
+                        nextTurnId,
+                        SimpleJson.escape(phase),
+                        SimpleJson.escape(roomStatus)
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "TURN_CHANGED", playerId, roomId, nextTurnId, payload
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            case GAME_FINISHED -> {
+                String winnerId = data.getOrDefault("winnerId", "");
+                String winReason = data.getOrDefault("winReason", "");
+                String winReasonLabel = data.getOrDefault("winReasonLabel", "");
+                recordFinishedMatchElo(room);
+                String remainingPlayers = data.getOrDefault("remainingPlayers", "0");
+                String senderId = playerId.isEmpty() ? "SERVER" : playerId;
+                String payload = String.format(
+                        "{\"roomStatus\":\"FINISHED\",\"remainingPlayers\":\"%s\",\"winnerId\":\"%s\",\"winReason\":\"%s\",\"winReasonLabel\":\"%s\"}",
+                        SimpleJson.escape(remainingPlayers),
+                        SimpleJson.escape(winnerId),
+                        SimpleJson.escape(winReason),
+                        SimpleJson.escape(winReasonLabel)
+                );
+                stompBroker.broadcastToRoom(roomId, new GameMessage(
+                        "GAME_FINISHED", senderId, roomId, turnId, payload
+                ));
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
+            default -> {
+            }
+        }
+    }
+
+    private static String resolveEventTileName(GameRoom room, String explicitName, int pos) {
+        if (explicitName != null && !explicitName.isBlank()) {
+            return explicitName;
+        }
+        if (room != null && pos >= 0 && pos < 40) {
+            synchronized (room) {
+                model.tile.Tile t = room.getBoard().getTile(pos);
+                if (t != null && t.getName() != null && !t.getName().isBlank()) {
+                    return t.getName();
+                }
+            }
+        }
+        return "Ô #" + pos;
+    }
+
+    private static java.util.List<String> splitCsvList(String raw) {
+        java.util.List<String> list = new java.util.ArrayList<>();
+        if (raw == null || raw.isBlank()) {
+            return list;
+        }
+        for (String part : raw.split(",")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                list.add(trimmed);
+            }
+        }
+        return list;
+    }
+
+    private static long parseLongSafe(String raw, long fallback) {
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
     }
 
     private void acceptLoop() {
@@ -913,7 +1278,24 @@ public class ApiGatewayServer {
                 if (body == null) return;
                 String username = SimpleJson.getString(body, "username");
                 String password = SimpleJson.getString(body, "password");
-                GameMessage res = authController.login(username, password);
+                boolean forceLogin = Boolean.TRUE.equals(SimpleJson.getBoolean(body, "forceLogin"));
+                GameMessage res = authController.login(username, password, forceLogin);
+                int status = "ERROR".equals(res.getType()) ? HttpResponseWriter.mapErrorStatus(res) : 200;
+                HttpResponseWriter.writeGameMessage(out, status, res, keepAlive);
+                return;
+            }
+
+            // POST /api/v1/auth/logout | /api/auth/logout
+            if ("POST".equals(method) && ("/api/v1/auth/logout".equals(path) || "/api/auth/logout".equals(path))) {
+                GameMessage res = authController.logout(authHeader);
+                int status = "ERROR".equals(res.getType()) ? HttpResponseWriter.mapErrorStatus(res) : 200;
+                HttpResponseWriter.writeGameMessage(out, status, res, keepAlive);
+                return;
+            }
+
+            // POST /api/v1/auth/takeover | /api/auth/takeover
+            if ("POST".equals(method) && ("/api/v1/auth/takeover".equals(path) || "/api/auth/takeover".equals(path))) {
+                GameMessage res = authController.takeover(authHeader);
                 int status = "ERROR".equals(res.getType()) ? HttpResponseWriter.mapErrorStatus(res) : 200;
                 HttpResponseWriter.writeGameMessage(out, status, res, keepAlive);
                 return;
@@ -924,8 +1306,25 @@ public class ApiGatewayServer {
                     || "/api/auth/me".equals(path)
                     || "/api/v1/users/me".equals(path))) {
                 GameMessage res = authController.getCurrentUserProfile(authHeader);
-                int status = "ERROR".equals(res.getType()) ? HttpResponseWriter.mapErrorStatus(res) : 200;
-                HttpResponseWriter.writeGameMessage(out, status, res, keepAlive);
+                if ("ERROR".equals(res.getType())) {
+                    HttpResponseWriter.writeGameMessage(out, HttpResponseWriter.mapErrorStatus(res), res, keepAlive);
+                    return;
+                }
+                Map<String, Object> profileMap = new java.util.LinkedHashMap<>(SimpleJson.parseObject(res.getPayload()));
+                profileMap.put("activeRoom", buildActiveRoomDto(res.getSenderId()));
+                GameMessage enriched = new GameMessage("USER_PROFILE", res.getSenderId(), null, 0, SimpleJson.stringify(profileMap));
+                HttpResponseWriter.writeGameMessage(out, 200, enriched, keepAlive);
+                return;
+            }
+
+            // GET /api/v1/rooms/active | /api/rooms/active (placed before parseRoomRoute)
+            if ("GET".equals(method) && ("/api/v1/rooms/active".equals(path) || "/api/rooms/active".equals(path))) {
+                String userId = requireAuthenticatedUserId(authHeader, null, out, keepAlive);
+                if (userId == null) return;
+                Map<String, Object> activePayload = new java.util.LinkedHashMap<>();
+                activePayload.put("activeRoom", buildActiveRoomDto(userId));
+                GameMessage res = new GameMessage("ACTIVE_ROOM", userId, null, 0, SimpleJson.stringify(activePayload));
+                HttpResponseWriter.writeGameMessage(out, 200, res, keepAlive);
                 return;
             }
 
@@ -1066,8 +1465,25 @@ public class ApiGatewayServer {
                 roomManagerService.appendRoomLog(roomId, leavingName + " đã rời phòng.");
                 stompBroker.broadcastToRoom(roomId, res);
                 stompBroker.broadcastRoomSnapshot(roomId);
+            } else if ("ROOM_DETACHED".equals(res.getType())) {
+                roomManagerService.appendRoomLog(roomId, leavingName + " đã thoát ra sảnh (có thể quay lại).");
             } else if ("ROOM_DELETED".equals(res.getType())) {
                 stompBroker.broadcastToRoom(roomId, res);
+            }
+            HttpResponseWriter.writeGameMessage(out, 200, res, keepAlive);
+            return;
+        }
+
+        if ("POST".equals(method) && "surrender".equals(action)) {
+            String userId = requireAuthenticatedUserId(authHeader, roomId, out, keepAlive);
+            if (userId == null) return;
+
+            GameMessage res = WebSocketStompBroker.runWithDirectSnapshotSuppressed(
+                    () -> roomController.surrenderRoom(roomId, userId)
+            );
+            if ("ERROR".equals(res.getType())) {
+                HttpResponseWriter.writeGameMessage(out, HttpResponseWriter.mapErrorStatus(res), res, keepAlive);
+                return;
             }
             HttpResponseWriter.writeGameMessage(out, 200, res, keepAlive);
             return;
@@ -1084,9 +1500,18 @@ public class ApiGatewayServer {
                 HttpResponseWriter.writeGameMessage(out, HttpResponseWriter.mapErrorStatus(res), res, keepAlive);
                 return;
             }
-            roomManagerService.appendRoomLog(roomId, "Ván đấu đã bắt đầu!");
-            stompBroker.broadcastToRoom(roomId, res);
-            stompBroker.broadcastRoomSnapshot(roomId);
+            ExecutorService pool = this.broadcastPool;
+            if (pool != null && !pool.isShutdown() && running) {
+                pool.execute(() -> {
+                    if (running) {
+                        stompBroker.broadcastToRoom(roomId, res);
+                        stompBroker.broadcastRoomSnapshot(roomId);
+                    }
+                });
+            } else {
+                stompBroker.broadcastToRoom(roomId, res);
+                stompBroker.broadcastRoomSnapshot(roomId);
+            }
             HttpResponseWriter.writeGameMessage(out, 200, res, keepAlive);
             return;
         }
@@ -1119,7 +1544,45 @@ public class ApiGatewayServer {
             HttpResponseWriter.writeGameMessage(out, 401, err, keepAlive);
             return null;
         }
+        String sid = jwtTokenProvider.extractSessionId(authHeader);
+        SessionManager sessionManager = authController.getSessionManager();
+        if (sessionManager != null && !sessionManager.isSessionValid(userId, sid)) {
+            GameMessage err = new GameMessage(
+                    "ERROR", userId, roomId, 0,
+                    "{\"error\":\"SESSION_REVOKED\",\"message\":\"Phiên đăng nhập đã bị thu hồi hoặc đăng nhập ở thiết bị khác.\"}"
+            );
+            HttpResponseWriter.writeGameMessage(out, 401, err, keepAlive);
+            return null;
+        }
         return userId;
+    }
+
+    private Map<String, Object> buildActiveRoomDto(String userId) {
+        GameRoom active = roomManagerService.findActiveRoomForUser(userId);
+        if (active == null) {
+            return null;
+        }
+        synchronized (active) {
+            if (active.getStatus() == model.RoomStatus.FINISHED) {
+                return null;
+            }
+            String playerStatus = null;
+            for (Player p : active.getPlayers()) {
+                if (userId.equals(p.getId())) {
+                    playerStatus = p.getStatus().name();
+                    break;
+                }
+            }
+            if (playerStatus == null || "BANKRUPT".equals(playerStatus)) {
+                return null;
+            }
+            Map<String, Object> dto = new java.util.LinkedHashMap<>();
+            dto.put("roomId", active.getId());
+            dto.put("roomName", active.getName());
+            dto.put("status", active.getStatus().name());
+            dto.put("playerStatus", playerStatus);
+            return dto;
+        }
     }
 
     private String resolveDisplayName(String userId, String authHeader, String preferredName) {

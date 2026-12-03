@@ -17,9 +17,43 @@ api.interceptors.request.use((config) => {
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
-      localStorage.removeItem('accessToken')
-      localStorage.removeItem('currentUser')
+    const status = error.response?.status
+    const requestUrl = String(error.config?.url || '')
+    const isAuthEntry =
+      /\/auth\/login\b/i.test(requestUrl) || /\/auth\/register\b/i.test(requestUrl)
+
+    if (status === 401 && !isAuthEntry) {
+      const errData = parseGamePayload(error.response?.data)
+      const errCode = String(
+        errData?.error || errData?.code || error.response?.data?.error || '',
+      )
+      const errMsg = String(errData?.message || '')
+      const isRevoked =
+        errCode === 'SESSION_REVOKED' || /SESSION_REVOKED/i.test(errMsg)
+
+      const authHeader = String(error.config?.headers?.Authorization || '')
+      const sentToken = authHeader.replace(/^Bearer\s+/i, '').trim()
+      const currentToken = localStorage.getItem('accessToken') || ''
+
+      if (!sentToken || sentToken === currentToken) {
+        localStorage.removeItem('accessToken')
+        localStorage.removeItem('currentUser')
+        localStorage.removeItem('sessionId')
+        sessionStorage.removeItem('activeRoomId')
+      }
+
+      const notice = isRevoked
+        ? errMsg || 'Tài khoản đã đăng nhập ở thiết bị khác. Phiên hiện tại đã đăng xuất.'
+        : 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.'
+      sessionStorage.setItem('authNotice', notice)
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('monopoly:session-revoked', {
+            detail: { revoked: isRevoked, message: notice },
+          }),
+        )
+      }
     }
     return Promise.reject(error)
   },

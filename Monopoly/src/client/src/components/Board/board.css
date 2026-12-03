@@ -703,6 +703,434 @@
     padding: 0 6px;
     font-size: 9px;
   }
+
+  .tile-badges-row {
+    gap: 1px;
+  }
+
+  .tile-haunt-badge,
+  .tile-owner,
+  .tile-hotel,
+  .tile-station-lvl {
+    font-size: 4.5px;
+    padding: 0.5px 2px;
+  }
+
+  .center-event-overlay {
+    top: 4px;
+    width: calc(100% - 12px);
+    padding: 6px 8px;
+    gap: 2px;
+  }
+
+  .board-center.has-center-event .center-brand,
+  .board-center.has-center-event .event-banner {
+    opacity: 0;
+  }
+
+  .center-event-headline {
+    font-size: 11px;
+  }
+
+  .center-event-route,
+  .center-event-effect-line {
+    font-size: 9.5px;
+  }
+
+  .board-phase-overlay {
+    padding: 10px;
+  }
+
+  .order-roll-row {
+    padding: 5px 8px;
+    font-size: 11px;
+  }
+}
+
+/* Tile badge row (prevents overlap on all 4 edges) */
+.tile-badges-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+  z-index: 5;
+  flex: none;
+  pointer-events: none;
+}
+
+.tile-badges-left {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+/* Haunted tile & Ghost pawn styling */
+.board-tile.tile-haunted {
+  border-color: #a855f7 !important;
+  background: linear-gradient(155deg, #faf5ff, #f3e8ff) !important;
+  box-shadow: inset 0 0 8px rgba(168, 85, 247, 0.32), 0 0 6px rgba(147, 51, 234, 0.24);
+}
+
+.tile-haunt-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 3px;
+  border-radius: 3px;
+  background: #7e22ce;
+  color: #faf5ff;
+  border: 1px solid #e9d5ff;
+  font-size: 5.5px;
+  font-weight: 800;
+  line-height: 1.05;
+  white-space: nowrap;
+  flex: none;
+}
+
+.tile-pawns span.pawn-ghost {
+  background: rgba(126, 34, 206, 0.78) !important;
+  border: 1.5px dashed #f3e8ff;
+  box-shadow: 0 0 8px rgba(168, 85, 247, 0.9);
+  opacity: 0.9;
+  font-size: 7px;
+}
+
+.inspector-flag.flag-haunted {
+  background: rgba(168, 85, 247, 0.18);
+  color: #e9d5ff;
+  border: 1px solid rgba(168, 85, 247, 0.45);
+}
+
+.roll-main.roll-ghost {
+  background: linear-gradient(180deg, #9333ea, #6b21a8);
+  border-bottom-color: #4c1d95;
+  box-shadow: 0 10px 22px rgba(147, 51, 234, 0.35);
+}
+
+/* Prominent, non-blocking center-board event overlay */
+.center-event-overlay {
+  position: absolute;
+  top: 46px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(88%, 360px);
+  z-index: 28;
+  pointer-events: none;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.94);
+  color: #f8fafc;
+  border: 1.5px solid rgba(129, 140, 248, 0.7);
+  box-shadow: 0 14px 32px rgba(15, 23, 42, 0.42);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  animation: centerEventIn 0.22s ease-out;
+}
+
+.center-event-overlay.tone-success {
+  border-color: rgba(52, 211, 153, 0.85);
+  background: rgba(6, 78, 59, 0.95);
+}
+
+.center-event-overlay.tone-warn {
+  border-color: rgba(251, 191, 36, 0.85);
+  background: rgba(120, 53, 15, 0.95);
+}
+
+.center-event-overlay.tone-danger {
+  border-color: rgba(244, 63, 94, 0.85);
+  background: rgba(136, 19, 55, 0.95);
+}
+
+.center-event-overlay.tone-ghost {
+  border-color: rgba(192, 132, 252, 0.9);
+  background: rgba(59, 7, 100, 0.95);
+}
+
+.center-event-headline {
+  font-size: 14px;
+  font-weight: 800;
+  line-height: 1.25;
+  color: #fff;
+}
+
+.center-event-route {
+  font-size: 11px;
+  font-weight: 700;
+  color: #fde047;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  padding: 2px 9px;
+  align-self: center;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.center-event-effects {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+}
+
+.center-event-effect-line {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #e2e8f0;
+  line-height: 1.3;
+}
+
+@keyframes centerEventIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+/* Order Roll & Ghost Interrupt Overlays inside .board-center */
+.board-phase-overlay {
+  position: absolute;
+  inset: 8px;
+  z-index: 45;
+  border-radius: 16px;
+  background: rgba(15, 23, 42, 0.96);
+  color: #f8fafc;
+  border: 1.5px solid rgba(129, 140, 248, 0.55);
+  box-shadow: 0 22px 48px rgba(0, 0, 0, 0.52);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  overflow-y: auto;
+}
+
+.board-phase-overlay.ghost-interrupt-overlay {
+  border-color: rgba(192, 132, 252, 0.78);
+  background: linear-gradient(160deg, rgba(46, 16, 101, 0.97), rgba(15, 23, 42, 0.98));
+  justify-content: center;
+}
+
+.phase-overlay-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.phase-overlay-eyebrow {
+  display: block;
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.7px;
+  color: #fcd34d;
+}
+
+.phase-overlay-head h3 {
+  margin: 2px 0 0;
+  font-size: 17px;
+  font-weight: 800;
+  color: #fff;
+}
+
+.phase-overlay-timer {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  color: #fde047;
+  font-size: 12px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+.phase-overlay-timer.timer-ghost {
+  background: rgba(168, 85, 247, 0.22);
+  border-color: rgba(192, 132, 252, 0.55);
+  color: #f3e8ff;
+}
+
+.phase-overlay-sub {
+  margin: 0;
+  font-size: 11.5px;
+  color: #cbd5e1;
+  text-align: center;
+}
+
+.order-roll-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.order-roll-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: rgba(30, 41, 59, 0.75);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  font-size: 12px;
+}
+
+.order-roll-row.is-me {
+  border-color: rgba(251, 113, 133, 0.55);
+  background: rgba(244, 63, 94, 0.14);
+}
+
+.order-roll-player {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.order-roll-avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 800;
+  color: #fff;
+  flex: none;
+}
+
+.order-roll-name {
+  font-weight: 700;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.order-roll-result {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.order-roll-dice {
+  font-size: 12px;
+  color: #e2e8f0;
+  font-variant-numeric: tabular-nums;
+}
+
+.order-roll-dice b {
+  color: #6ee7b7;
+}
+
+.order-badge {
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.order-badge.badge-double {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+  border: 1px solid rgba(52, 211, 153, 0.45);
+}
+
+.order-badge.badge-timeout {
+  background: rgba(244, 63, 94, 0.22);
+  color: #fda4af;
+  border: 1px solid rgba(244, 63, 94, 0.45);
+}
+
+.order-roll-waiting {
+  color: #94a3b8;
+  font-size: 11px;
+}
+
+.order-roll-done {
+  color: #a5b4fc;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.order-roll-btn {
+  width: 100%;
+  flex: none;
+}
+
+.ghost-interrupt-dice {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid rgba(192, 132, 252, 0.35);
+  font-size: 12.5px;
+}
+
+.ghost-dice-pill {
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: 20px;
+  font-weight: 800;
+  color: #f3e8ff;
+  letter-spacing: 0.5px;
+}
+
+.ghost-dice-pill b {
+  color: #fde047;
+}
+
+.ghost-interrupt-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 8px;
+}
+
+.ghost-nudge-btn {
+  height: 40px;
+  border: 0;
+  border-bottom: 3px solid #6b21a8;
+  border-radius: 10px;
+  background: #9333ea;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.ghost-nudge-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  border-bottom-width: 1px;
+}
+
+.ghost-pass-btn {
+  height: 40px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 10px;
+  background: rgba(30, 41, 59, 0.85);
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -715,7 +1143,8 @@
   .board-tile.tile-fx-dynamite,
   .board-tile.tile-fx-takeover,
   .dice-zone.dice-fx-magic .dice-cube,
-  .item-fx-banner {
+  .item-fx-banner,
+  .center-event-overlay {
     animation: none !important;
     transition: none !important;
   }

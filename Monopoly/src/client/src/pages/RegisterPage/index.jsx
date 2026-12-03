@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { UserRound, CircleUserRound, LockKeyhole, Eye, EyeOff, AlertCircle, ArrowRight } from 'lucide-react'
 import Logo from '../../components/Logo'
 import api, { getApiError, parseGamePayload } from '../../plugins/api'
+import { announceSessionTakeover } from '../../plugins/sessionGuard'
 
 export default function RegisterPage() {
   const navigate = useNavigate()
@@ -38,9 +39,15 @@ export default function RegisterPage() {
         setErrorMsg('Máy chủ không trả về token xác thực.')
         return
       }
+      const userObj = payload.user || payload
+      const sid = payload.sessionId || payload.sid || ''
       localStorage.setItem('accessToken', token)
-      localStorage.setItem('currentUser', JSON.stringify(payload.user || payload))
+      localStorage.setItem('currentUser', JSON.stringify(userObj))
+      if (sid) {
+        localStorage.setItem('sessionId', sid)
+      }
       sessionStorage.removeItem('activeRoomId')
+      announceSessionTakeover(userObj.userId || userObj.id || userObj.username, sid)
       navigate('/', { replace: true })
     } catch (error) {
       setErrorMsg(getApiError(error, 'Không thể tạo tài khoản.'))

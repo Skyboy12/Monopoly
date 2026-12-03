@@ -37,6 +37,8 @@ public class JailTile extends Tile {
             if (!paid) {
                 if (player.getMoney() + player.getLiquidationValue() >= Player.BAIL_AMOUNT) {
                     player.registerDebt(Player.BAIL_AMOUNT, null, true);
+                } else if (room != null && room.isEngineManaged()) {
+                    player.registerInsolvent(null);
                 } else {
                     // Không đủ $50 bảo lãnh sau 3 lượt -> Phá sản trước ngân hàng
                     player.declareBankruptcy(null);

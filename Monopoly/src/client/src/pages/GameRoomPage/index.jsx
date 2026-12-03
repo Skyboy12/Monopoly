@@ -26,8 +26,11 @@ import {
   RefreshCw,
   Building2,
   Handshake,
+  Ghost,
+  Flag,
 } from 'lucide-react'
 import Board from '../../components/Board'
+import SessionGuardModal from '../../components/SessionGuardModal'
 import {
   BOARD_TILE_META,
   ITEM_UI_META,
@@ -36,6 +39,7 @@ import {
 } from '../../data/gameData'
 import api, { getApiError, parseGamePayload } from '../../plugins/api'
 import { createGameSocket } from '../../plugins/gameSocket'
+import { useSingleTabGuard } from '../../plugins/useSingleTabGuard'
 import { BAIL_AMOUNT, formatMoney } from '../../utils/money'
 
 function readStoredUser() {
@@ -117,8 +121,12 @@ function describePhase(roomStatus, phase) {
   if (roomStatus === 'WAITING') return 'Đang chờ người chơi'
   if (roomStatus === 'FINISHED') return 'Ván đấu kết thúc'
   switch (phase) {
+    case 'ORDER_ROLLING':
+      return 'Tung xúc xắc thứ tự lượt'
     case 'AWAITING_ROLL':
       return 'Chờ gieo xúc xắc'
+    case 'AWAITING_GHOST_INTERRUPT':
+      return 'Bóng ma can thiệp xúc xắc'
     case 'RESOLVING_ACTION':
       return 'Đang xử lý ô cờ'
     case 'AWAITING_DECISION':
@@ -173,6 +181,8 @@ export default function GameRoomPage() {
     winnerId: '',
     winReason: '',
     winReasonLabel: '',
+    orderRoll: null,
+    ghostInterrupt: null,
   })
 
   const [loadingSnapshot, setLoadingSnapshot] = useState(true)
@@ -181,12 +191,15 @@ export default function GameRoomPage() {
   const [hoveredPlayerId, setHoveredPlayerId] = useState(null)
   const [pinnedPlayerId, setPinnedPlayerId] = useState(null)
   const [lastRollerName, setLastRollerName] = useState('')
-  const [actionBanner, setActionBanner] = useState(null)
+  const [centerEvent, setCenterEvent] = useState(null)
   const [moneyDeltas, setMoneyDeltas] = useState({})
-  const actionBannerTimerRef = useRef(null)
+  const centerEventTimerRef = useRef(null)
+  const pendingCenterRollRef = useRef(null)
   const rollingAnimTimerRef = useRef(null)
   const prevMoneyRef = useRef({})
   const [leaving, setLeaving] = useState(false)
+  const [surrenderModal, setSurrenderModal] = useState(false)
+  const [surrendering, setSurrendering] = useState(false)
   const [wsConnected, setWsConnected] = useState(false)
   const [wsStatus, setWsStatus] = useState('connecting')
   const [serverTimeline, setServerTimeline] = useState([])
@@ -194,6 +207,7 @@ export default function GameRoomPage() {
   const [itemFx, setItemFx] = useState(null)
   const [toast, setToast] = useState('')
   const [turnDeadline, setTurnDeadline] = useState(() => Date.now() + 30000)
+  const [clockSkewMs, setClockSkewMs] = useState(0)
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   // Context prompt state when using targeted items
@@ -212,6 +226,81 @@ export default function GameRoomPage() {
   const hasConnectedOnceRef = useRef(false)
   const clockSkewRef = useRef(0)
   const localNoticeSeqRef = useRef(0)
+
+  const tabGuard = useSingleTabGuard({
+    userId: playerId || currentUser.username || '',
+    onBeforeRedirect: () => {
+      socketRef.current?.disconnect()
+    },
+  })
+
+  const showCenterEvent = useCallback(
+    ({ key, headline, route = '', effects = [], tone = 'info', isRoll = false, turnId = null, durationMs = 3600 }) => {
+      if (centerEventTimerRef.current) {
+        window.clearTimeout(centerEventTimerRef.current)
+      }
+      const nextEvt = {
+        key: key || `evt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        headline,
+        route,
+        effects: Array.isArray(effects) ? effects.filter(Boolean) : [],
+        tone,
+        turnId,
+        ts: Date.now(),
+      }
+      if (isRoll) {
+        pendingCenterRollRef.current = nextEvt
+      } else {
+        pendingCenterRollRef.current = null
+      }
+      setCenterEvent(nextEvt)
+      centerEventTimerRef.current = window.setTimeout(() => {
+        setCenterEvent(null)
+        pendingCenterRollRef.current = null
+      }, durationMs)
+    },
+    [],
+  )
+
+  const appendOrShowCenterEffect = useCallback(
+    (effectText, { fallbackHeadline, tone = 'info', turnId = null, durationMs = 3800 } = {}) => {
+      const pending = pendingCenterRollRef.current
+      const sameTurn =
+        pending &&
+        Date.now() - pending.ts < 3000 &&
+        (turnId == null || pending.turnId == null || Number(turnId) === Number(pending.turnId))
+      if (sameTurn) {
+        const mergedEffects = pending.effects.includes(effectText)
+          ? pending.effects
+          : [...pending.effects, effectText]
+        const updated = {
+          ...pending,
+          tone: tone !== 'info' ? tone : pending.tone,
+          effects: mergedEffects,
+          key: `${pending.key}-e${mergedEffects.length}`,
+        }
+        pendingCenterRollRef.current = updated
+        setCenterEvent(updated)
+        if (centerEventTimerRef.current) {
+          window.clearTimeout(centerEventTimerRef.current)
+        }
+        centerEventTimerRef.current = window.setTimeout(() => {
+          setCenterEvent(null)
+          pendingCenterRollRef.current = null
+        }, durationMs)
+        return
+      }
+      showCenterEvent({
+        headline: fallbackHeadline || effectText,
+        effects: fallbackHeadline && fallbackHeadline !== effectText ? [effectText] : [],
+        tone,
+        isRoll: false,
+        turnId,
+        durationMs,
+      })
+    },
+    [showCenterEvent],
+  )
 
   useEffect(() => {
     gameStateRef.current = gameState
@@ -282,6 +371,12 @@ export default function GameRoomPage() {
       }
       if (itemFxTimerRef.current) {
         window.clearTimeout(itemFxTimerRef.current)
+      }
+      if (centerEventTimerRef.current) {
+        window.clearTimeout(centerEventTimerRef.current)
+      }
+      if (rollingAnimTimerRef.current) {
+        window.clearTimeout(rollingAnimTimerRef.current)
       }
     }
   }, [])
@@ -401,6 +496,18 @@ export default function GameRoomPage() {
           payload.winReasonLabel !== undefined
             ? String(payload.winReasonLabel)
             : prev.winReasonLabel,
+        orderRoll:
+          payload.orderRoll !== undefined
+            ? payload.orderRoll
+            : nextPhase === 'ORDER_ROLLING'
+              ? prev.orderRoll
+              : null,
+        ghostInterrupt:
+          payload.ghostInterrupt !== undefined
+            ? payload.ghostInterrupt
+            : nextPhase === 'AWAITING_GHOST_INTERRUPT'
+              ? prev.ghostInterrupt
+              : null,
       }
 
       const turnKey = `${nextTurnId}:${nextCurrentPlayerId}:${nextRoomStatus}`
@@ -412,7 +519,9 @@ export default function GameRoomPage() {
       playersRef.current = nextPlayers
 
       if (typeof payload.serverTimeEpochMs === 'number' && payload.serverTimeEpochMs > 0) {
-        clockSkewRef.current = Date.now() - payload.serverTimeEpochMs
+        const nextSkew = Date.now() - payload.serverTimeEpochMs
+        clockSkewRef.current = nextSkew
+        setClockSkewMs(nextSkew)
       }
 
       setGameState(nextState)
@@ -544,14 +653,205 @@ export default function GameRoomPage() {
             break
           }
           case 'GAME_STARTED': {
+            const startedPhase = payload.actionPhase || payload.phase || 'AWAITING_ROLL'
             setGameState((prev) => ({
               ...prev,
               roomStatus: 'PLAYING',
               turnId: payload.turnId ?? message.turnId ?? prev.turnId,
-              phase: payload.actionPhase || 'AWAITING_ROLL',
+              phase: startedPhase,
               botControl: false,
             }))
             syncTurnDeadline(payload, true)
+            break
+          }
+          case 'ORDER_ROLL_STARTED':
+          case 'ORDER_ROLL_TIEBREAKER': {
+            setRolling(false)
+            setGameState((prev) => ({
+              ...prev,
+              roomStatus: 'PLAYING',
+              phase: 'ORDER_ROLLING',
+              orderRoll: payload.orderRoll || {
+                ...(prev.orderRoll || {}),
+                ...payload,
+                entries: Array.isArray(payload.entries)
+                  ? payload.entries
+                  : Number(payload.round ?? 1) === Number(prev.orderRoll?.round ?? 0)
+                    ? prev.orderRoll?.entries || []
+                    : [],
+              },
+            }))
+            syncTurnDeadline(
+              payload.turnDeadlineEpochMs
+                ? payload
+                : { ...payload, turnTimeoutSeconds: Number(payload.timeoutSeconds ?? 30) },
+              true,
+            )
+            if (message.type === 'ORDER_ROLL_TIEBREAKER') {
+              showCenterEvent({
+                headline: `Hòa điểm — Vòng phân định #${payload.round ?? 2}!`,
+                effects: ['Những người chơi hòa điểm hãy tung lại xúc xắc thứ tự'],
+                tone: 'warn',
+              })
+            }
+            break
+          }
+          case 'ORDER_ROLL_SUBMITTED': {
+            if (payload.orderRoll) {
+              setGameState((prev) => ({ ...prev, orderRoll: payload.orderRoll }))
+            } else {
+              void fetchSnapshot()
+            }
+            break
+          }
+          case 'ORDER_ROLL_COMPLETED': {
+            setGameState((prev) => ({
+              ...prev,
+              phase: payload.actionPhase || 'AWAITING_ROLL',
+              turnId: payload.turnId ?? 1,
+              orderRoll: null,
+            }))
+            syncTurnDeadline(payload, true)
+            showCenterEvent({
+              headline: 'Đã chốt thứ tự lượt chơi!',
+              effects: payload.firstPlayerName
+                ? [`${payload.firstPlayerName} đi đầu tiên`]
+                : ['Trận đấu chính thức bắt đầu'],
+              tone: 'success',
+            })
+            void fetchSnapshot()
+            break
+          }
+          case 'GHOST_INTERRUPT_OPENED': {
+            setRolling(false)
+            setGameState((prev) => ({
+              ...prev,
+              phase: 'AWAITING_GHOST_INTERRUPT',
+              ghostInterrupt: payload.ghostInterrupt || payload,
+              lastDice:
+                payload.dice1 != null
+                  ? { dice1: payload.dice1, dice2: payload.dice2, total: payload.total }
+                  : prev.lastDice,
+            }))
+            syncTurnDeadline(
+              payload.turnDeadlineEpochMs
+                ? payload
+                : { ...payload, turnTimeoutSeconds: Number(payload.timeoutSeconds ?? 6) },
+              true,
+            )
+            break
+          }
+          case 'GHOST_DICE_MANIPULATED': {
+            const ghostName = payload.ghostName || resolveActorName(payload.ghostId)
+            const delta = Number(payload.delta ?? 0)
+            const newTotal = payload.newTotal ?? payload.total
+            showCenterEvent({
+              headline: `👻 ${ghostName} bẻ xúc xắc (${delta > 0 ? `+${delta}` : delta})!`,
+              effects: [
+                `Kết quả mới: ${payload.dice1 ?? ''}+${payload.dice2 ?? ''} = ${newTotal}`,
+              ],
+              tone: 'ghost',
+              turnId: message.turnId ?? gameStateRef.current.turnId,
+            })
+            setGameState((prev) => ({
+              ...prev,
+              ghostInterrupt: null,
+              lastDice:
+                newTotal != null
+                  ? { dice1: payload.dice1, dice2: payload.dice2, total: newTotal }
+                  : prev.lastDice,
+            }))
+            break
+          }
+          case 'GHOST_CURSE_SELECTED': {
+            const targetId = payload.ghostId || payload.playerId || message.senderId
+            const effect = payload.effect || payload.curseEffect || 'RENT_HALVED'
+            setGameState((prev) => ({
+              ...prev,
+              players: prev.players.map((p) =>
+                p.id === targetId ? { ...p, ghostCursePreference: effect } : p,
+              ),
+            }))
+            if (targetId === playerId) {
+              showToast(
+                effect === 'NO_UPGRADE'
+                  ? 'Đã chọn lời nguyền: Ám khóa nâng cấp nhà (2 lượt)'
+                  : 'Đã chọn lời nguyền: Ám giảm 50% tiền thuê (2 lượt)',
+              )
+            }
+            break
+          }
+          case 'GHOST_GRUDGE_GAINED': {
+            const targetId = payload.ghostId || payload.playerId || message.senderId
+            if (payload.grudgePoints !== undefined) {
+              setGameState((prev) => ({
+                ...prev,
+                players: prev.players.map((p) =>
+                  p.id === targetId ? { ...p, grudgePoints: Number(payload.grudgePoints) } : p,
+                ),
+              }))
+            }
+            break
+          }
+          case 'TILE_HAUNTED': {
+            const tileIdx = Number(payload.tileIndex)
+            const tileName =
+              payload.tileName ||
+              (Number.isFinite(tileIdx) && tileIdx >= 0 ? BOARD_TILE_META[tileIdx]?.name : '') ||
+              `Ô #${tileIdx}`
+            const effect = payload.effect || payload.hauntEffect || 'RENT_HALVED'
+            const turns = Number(payload.turns ?? payload.hauntTurnsRemaining ?? 2)
+            const effectDesc =
+              effect === 'NO_UPGRADE'
+                ? `👻 Ám ${tileName}: Khóa nâng cấp (${turns} lượt)`
+                : `👻 Ám ${tileName}: -50% tiền thuê (${turns} lượt)`
+            appendOrShowCenterEffect(effectDesc, {
+              fallbackHeadline: `👻 Bóng ma đã ám ${tileName}!`,
+              tone: 'ghost',
+              turnId: message.turnId ?? payload.turnId,
+            })
+            if (Number.isFinite(tileIdx) && tileIdx >= 0) {
+              setGameState((prev) => ({
+                ...prev,
+                tiles: prev.tiles.map((t) =>
+                  t.index === tileIdx
+                    ? {
+                        ...t,
+                        hauntedByGhostId: payload.ghostId || 'ghost',
+                        hauntEffect: effect,
+                        hauntTurnsRemaining: turns,
+                      }
+                    : t,
+                ),
+              }))
+            }
+            break
+          }
+          case 'GHOST_REVIVED': {
+            const revivedId = payload.ghostId || payload.playerId || message.senderId
+            const revivedName = payload.ghostName || resolveActorName(revivedId)
+            const cash = Number(payload.cashAwarded ?? payload.cash ?? payload.cashGranted ?? 400000)
+            appendOrShowCenterEffect(
+              `✨ ${revivedName} hồi sinh thành người chơi với ${formatMoney(cash)}!`,
+              {
+                fallbackHeadline: `✨ ${revivedName} đã hồi sinh!`,
+                tone: 'success',
+                turnId: message.turnId ?? payload.turnId,
+                durationMs: 4200,
+              },
+            )
+            void fetchSnapshot()
+            break
+          }
+          case 'PLAYER_SURRENDERED': {
+            const actorName = payload.playerName || resolveActorName(payload.playerId || message.senderId)
+            const isAfk = payload.reason === 'AFK_LIMIT'
+            showCenterEvent({
+              headline: isAfk ? `${actorName} bị xử thua (AFK 10 lượt)` : `${actorName} đã đầu hàng!`,
+              effects: [isAfk ? 'Tự động rời cuộc chơi do không thao tác' : 'Tài sản được chuyển giao'],
+              tone: 'danger',
+            })
+            void fetchSnapshot()
             break
           }
           case 'TURN_TIMED_OUT': {
@@ -604,14 +904,37 @@ export default function GameRoomPage() {
             }
             const rollerId = payload.playerId || message.senderId || gameStateRef.current.currentPlayerId
             const rollerName = payload.playerName || resolveActorName(rollerId)
+            const isGhostRoll = payload.isGhost === true || payload.isGhost === 'true'
             if (rollerName) setLastRollerName(rollerName)
-            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
-            setActionBanner({
+
+            const fromPos = payload.fromPosition !== undefined ? Number(payload.fromPosition) : null
+            const toPos = Number(
+              payload.finalPosition ?? payload.newPosition ?? -1,
+            )
+            const fromTileLabel =
+              fromPos != null && fromPos >= 0
+                ? `#${fromPos} ${payload.fromTileName || BOARD_TILE_META[fromPos]?.name || ''}`.trim()
+                : ''
+            const toTileLabel =
+              toPos >= 0
+                ? `#${toPos} ${payload.finalTileName || payload.toTileName || BOARD_TILE_META[toPos]?.name || ''}`.trim()
+                : ''
+            const routeText =
+              fromTileLabel && toTileLabel && fromPos !== toPos
+                ? `${fromTileLabel} → ${toTileLabel}`
+                : toTileLabel || ''
+
+            showCenterEvent({
               key: `roll-${Date.now()}`,
-              text: `${rollerName || 'Người chơi'} tung được ${payload.total}`,
-              tone: 'info',
+              headline: `${rollerName || 'Người chơi'}${isGhostRoll ? ' (👻 Bóng ma)' : ''} gieo ${payload.total} (${payload.dice1}+${payload.dice2})`,
+              route: routeText,
+              effects: [],
+              tone: isGhostRoll ? 'ghost' : 'info',
+              isRoll: true,
+              turnId: payload.currentTurnId ?? message.turnId ?? gameStateRef.current.turnId,
+              durationMs: 3600,
             })
-            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
+
             setGameState((prev) => {
               if (eventTurnId > 0 && eventTurnId < prev.turnId) return prev
               const nextPhase =
@@ -621,6 +944,7 @@ export default function GameRoomPage() {
                 ...prev,
                 turnId: payload.currentTurnId ?? message.turnId ?? prev.turnId,
                 phase: nextPhase,
+                ghostInterrupt: null,
                 lastDice: diceObj,
                 upgradeTileIndex:
                   payload.upgradeTileIndex !== undefined
@@ -650,13 +974,12 @@ export default function GameRoomPage() {
               (Number.isFinite(tileIdx) && tileIdx >= 0 ? BOARD_TILE_META[tileIdx]?.name : '') ||
               `Ô #${tileIdx}`
             const nextMoney = payload.remainingMoney ?? payload.playerMoney
-            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
-            setActionBanner({
+            showCenterEvent({
               key: `buy-${Date.now()}`,
-              text: `${buyerName || 'Người chơi'} đã mua ${tileName}`,
+              headline: `${buyerName || 'Người chơi'} đã mua ${tileName}`,
+              effects: payload.price ? [`Giá mua: ${formatMoney(payload.price)}`] : [],
               tone: 'success',
             })
-            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
             setGameState((prev) => ({
               ...prev,
               upgradeTileIndex:
@@ -697,13 +1020,12 @@ export default function GameRoomPage() {
               payload.tileName ||
               (Number.isFinite(tileIdx) && tileIdx >= 0 ? BOARD_TILE_META[tileIdx]?.name : '') ||
               `Ô #${tileIdx}`
-            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
-            setActionBanner({
+            showCenterEvent({
               key: `buyout-${Date.now()}`,
-              text: `${buyerName || 'Người chơi'} đã mua đứt ${tileName} (${formatMoney(payload.price || 0)})`,
+              headline: `${buyerName || 'Người chơi'} mua đứt ${tileName}`,
+              effects: [`Thanh toán ${formatMoney(payload.price || 0)}`],
               tone: 'warn',
             })
-            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2800)
             setGameState((prev) => ({
               ...prev,
               upgradeTileIndex:
@@ -742,13 +1064,11 @@ export default function GameRoomPage() {
               `Ô #${tileIdx}`
             const nextMoney = payload.remainingMoney ?? payload.playerMoney
             const nextDebt = payload.debt ?? payload.playerDebt
-            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
-            setActionBanner({
+            showCenterEvent({
               key: `sell-${Date.now()}`,
-              text: `${sellerName || 'Người chơi'} đã bán ${tileName}`,
+              headline: `${sellerName || 'Người chơi'} đã bán ${tileName}`,
               tone: 'warn',
             })
-            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
             setGameState((prev) => ({
               ...prev,
               tiles:
@@ -784,13 +1104,12 @@ export default function GameRoomPage() {
                 : payload.hasHotel
                   ? 'Khách sạn'
                   : `Nhà cấp ${payload.houseCount ?? 1}`
-              if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
-              setActionBanner({
+              showCenterEvent({
                 key: `upgrade-${Date.now()}`,
-                text: `${upgraderName} nâng cấp ${tileName} (${levelLabel})`,
+                headline: `${upgraderName} nâng cấp ${tileName}`,
+                effects: [levelLabel],
                 tone: 'success',
               })
-              actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
               setGameState((prev) => ({
                 ...prev,
                 upgradeTileIndex:
@@ -834,24 +1153,22 @@ export default function GameRoomPage() {
           case 'RENT_PAID': {
             const payerName = resolveActorName(payload.payerId || message.senderId)
             const ownerName = resolveActorName(payload.ownerId)
-            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
-            setActionBanner({
-              key: `rent-${Date.now()}`,
-              text: `${payerName} trả ${formatMoney(payload.amount || 0)} tiền thuê cho ${ownerName}`,
+            const text = `Trả ${formatMoney(payload.amount || 0)} tiền thuê cho ${ownerName}`
+            appendOrShowCenterEffect(text, {
+              fallbackHeadline: `${payerName} ${text}`,
               tone: 'warn',
+              turnId: message.turnId ?? payload.turnId,
             })
-            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
             break
           }
           case 'TAX_PAID': {
             const payerName = resolveActorName(payload.playerId || message.senderId)
-            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
-            setActionBanner({
-              key: `tax-${Date.now()}`,
-              text: `${payerName} nộp ${formatMoney(payload.amount || 0)} (${payload.tileName || 'Thuế'})`,
+            const text = `Nộp ${formatMoney(payload.amount || 0)} (${payload.tileName || 'Thuế'})`
+            appendOrShowCenterEffect(text, {
+              fallbackHeadline: `${payerName}: ${text}`,
               tone: 'warn',
+              turnId: message.turnId ?? payload.turnId,
             })
-            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
             if (payload.jackpotPool !== undefined) {
               setGameState((prev) => ({ ...prev, jackpotPool: Number(payload.jackpotPool) }))
             }
@@ -859,13 +1176,13 @@ export default function GameRoomPage() {
           }
           case 'JACKPOT_CLAIMED': {
             const winnerName = resolveActorName(payload.playerId || message.senderId)
-            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
-            setActionBanner({
-              key: `jackpot-${Date.now()}`,
-              text: `${winnerName} trúng Quỹ Độc Đắc +${formatMoney(payload.amount || 0)}!`,
+            const text = `Trúng Quỹ Độc Đắc +${formatMoney(payload.amount || 0)}!`
+            appendOrShowCenterEffect(text, {
+              fallbackHeadline: `${winnerName} ${text}`,
               tone: 'success',
+              turnId: message.turnId ?? payload.turnId,
+              durationMs: 4000,
             })
-            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 3200)
             if (payload.jackpotPool !== undefined) {
               setGameState((prev) => ({ ...prev, jackpotPool: Number(payload.jackpotPool) }))
             }
@@ -874,46 +1191,44 @@ export default function GameRoomPage() {
           case 'CARD_DRAWN': {
             const actorName = resolveActorName(payload.playerId || message.senderId)
             const desc = payload.description || payload.title || 'Rút thẻ'
-            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
-            setActionBanner({
-              key: `card-${Date.now()}`,
-              text: `${actorName}: ${desc}`,
+            appendOrShowCenterEffect(`Thẻ: ${desc}`, {
+              fallbackHeadline: `${actorName}: ${desc}`,
               tone: 'info',
+              turnId: message.turnId ?? payload.turnId,
             })
-            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
             break
           }
           case 'DEBT_PENDING': {
             const debtorName = resolveActorName(payload.playerId || message.senderId)
-            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
-            setActionBanner({
-              key: `debt-${Date.now()}`,
-              text: `${debtorName} cần bán đất để trả nợ ${formatMoney(payload.amount || 0)}`,
-              tone: 'warn',
+            const text = `Cần bán đất để trả nợ ${formatMoney(payload.amount || 0)}`
+            appendOrShowCenterEffect(text, {
+              fallbackHeadline: `${debtorName}: ${text}`,
+              tone: 'danger',
+              turnId: message.turnId ?? payload.turnId,
             })
-            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
             break
           }
           case 'DEBT_SETTLED': {
             const debtorName = resolveActorName(payload.playerId || message.senderId)
-            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
-            setActionBanner({
+            showCenterEvent({
               key: `settled-${Date.now()}`,
-              text: `${debtorName} đã trả xong nợ`,
+              headline: `${debtorName} đã trả xong nợ`,
               tone: 'success',
             })
-            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
             break
           }
           case 'PLAYER_BANKRUPT': {
             const bankruptName = resolveActorName(payload.playerId || message.senderId)
-            if (actionBannerTimerRef.current) window.clearTimeout(actionBannerTimerRef.current)
-            setActionBanner({
+            const becameGhost = payload.becameGhost === true || payload.becameGhost === 'true'
+            showCenterEvent({
               key: `bankrupt-${Date.now()}`,
-              text: `${bankruptName} đã phá sản!`,
-              tone: 'warn',
+              headline: becameGhost
+                ? `👻 ${bankruptName} phá sản & hóa thành Bóng ma Báo thù!`
+                : `${bankruptName} đã phá sản!`,
+              tone: becameGhost ? 'ghost' : 'danger',
+              durationMs: 4200,
             })
-            actionBannerTimerRef.current = window.setTimeout(() => setActionBanner(null), 2500)
+            void fetchSnapshot()
             break
           }
           case 'SPECIAL_EVENT_TRIGGERED': {
@@ -934,6 +1249,7 @@ export default function GameRoomPage() {
           case 'ITEM_USED': {
             const actorId = payload.actorId || payload.playerId || message.senderId || ''
             const actorName = payload.playerName || resolveActorName(actorId)
+            const isAuto = payload.auto === true || payload.auto === 'true'
             const fxKey = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
             setItemFx({
               key: fxKey,
@@ -950,8 +1266,18 @@ export default function GameRoomPage() {
                 payload.tileIndex !== undefined && payload.tileIndex !== ''
                   ? Number(payload.tileIndex)
                   : null,
-              auto: payload.auto === true || payload.auto === 'true',
+              auto: isAuto,
             })
+            if (isAuto) {
+              appendOrShowCenterEffect(
+                `🛡️ ${actorName} tự động kích hoạt ${payload.itemName || payload.itemId}!`,
+                {
+                  fallbackHeadline: `${actorName} dùng ${payload.itemName || payload.itemId}`,
+                  tone: 'success',
+                  turnId: message.turnId ?? payload.turnId,
+                },
+              )
+            }
             if (itemFxTimerRef.current) {
               window.clearTimeout(itemFxTimerRef.current)
             }
@@ -995,6 +1321,7 @@ export default function GameRoomPage() {
                 botControl: Boolean(payload.botControl),
                 roomStatus: payload.roomStatus || prev.roomStatus,
                 lastDice: prev.lastDice,
+                ghostInterrupt: null,
                 upgradeTileIndex: -1,
                 buyoutTileIndex: -1,
                 upgradedThisTurn: false,
@@ -1044,7 +1371,7 @@ export default function GameRoomPage() {
       socketRef.current = null
       setWsConnected(false)
     }
-  }, [resolvedRoomId, playerId, applySnapshot, addLocalNotice, mergeServerTimeline, fetchSnapshot, showToast, syncTurnDeadline, resolveActorName, navigate])
+  }, [resolvedRoomId, playerId, applySnapshot, addLocalNotice, mergeServerTimeline, fetchSnapshot, showToast, showCenterEvent, appendOrShowCenterEffect, syncTurnDeadline, resolveActorName, navigate])
 
   // 4s fallback REST snapshot polling ONLY while WebSocket is disconnected
   useEffect(() => {
@@ -1070,7 +1397,11 @@ export default function GameRoomPage() {
   const isRollPhase = gameState.phase === 'AWAITING_ROLL' || gameState.phase === 'TIMEOUT'
   const isInJailTurn = isMyTurn && myPlayer?.status === 'IN_JAIL'
   const canRoll =
-    isMyTurn && isRollPhase && (myPlayer?.status === 'ACTIVE' || myPlayer?.status === 'IN_JAIL')
+    isMyTurn &&
+    isRollPhase &&
+    (myPlayer?.status === 'ACTIVE' ||
+      myPlayer?.status === 'IN_JAIL' ||
+      myPlayer?.status === 'GHOST')
   const canPayBail =
     isMyTurn &&
     isRollPhase &&
@@ -1209,15 +1540,53 @@ export default function GameRoomPage() {
   const turnTime = isPlaying
     ? Math.min(timeoutSec, Math.max(0, Math.ceil((turnDeadline - nowMs) / 1000)))
     : 0
+  const orderRollCountdown =
+    isPlaying && gameState.phase === 'ORDER_ROLLING'
+      ? Math.min(
+          30,
+          Math.max(
+            0,
+            Math.ceil(
+              ((gameState.orderRoll?.deadlineEpochMs
+                ? gameState.orderRoll.deadlineEpochMs + clockSkewMs
+                : turnDeadline) -
+                nowMs) /
+                1000,
+            ),
+          ),
+        )
+      : 0
+  const ghostInterruptCountdown =
+    isPlaying && gameState.phase === 'AWAITING_GHOST_INTERRUPT'
+      ? Math.min(
+          6,
+          Math.max(
+            0,
+            Math.ceil(
+              ((gameState.ghostInterrupt?.deadlineEpochMs
+                ? gameState.ghostInterrupt.deadlineEpochMs + clockSkewMs
+                : turnDeadline) -
+                nowMs) /
+                1000,
+            ),
+          ),
+        )
+      : 0
 
   // Client-side stuck-at-0s self-heal watchdog
   useEffect(() => {
-    if (!isPlaying || turnTime > 0) return undefined
+    const activeTimer =
+      gameState.phase === 'ORDER_ROLLING'
+        ? orderRollCountdown
+        : gameState.phase === 'AWAITING_GHOST_INTERRUPT'
+          ? ghostInterruptCountdown
+          : turnTime
+    if (!isPlaying || activeTimer > 0) return undefined
     const timer = window.setTimeout(() => {
       void fetchSnapshot()
     }, 2500)
     return () => window.clearTimeout(timer)
-  }, [isPlaying, turnTime, fetchSnapshot])
+  }, [isPlaying, gameState.phase, turnTime, orderRollCountdown, ghostInterruptCountdown, fetchSnapshot])
 
   const startGame = async () => {
     if (!canStartGame) return
@@ -1307,6 +1676,50 @@ export default function GameRoomPage() {
       sessionStorage.removeItem('activeRoomId')
       socketRef.current?.disconnect()
       navigate('/', { replace: true })
+    }
+  }
+
+  const confirmSurrender = async () => {
+    if (surrendering) return
+    setSurrendering(true)
+    try {
+      await api.post(`/api/v1/rooms/${encodeURIComponent(resolvedRoomId)}/surrender`, {})
+      sessionStorage.removeItem('activeRoomId')
+      socketRef.current?.disconnect()
+      navigate('/', { replace: true })
+    } catch (error) {
+      showToast(getApiError(error, 'Không thể đầu hàng lúc này.'))
+      setSurrenderModal(false)
+    } finally {
+      setSurrendering(false)
+    }
+  }
+
+  const handleOrderRoll = () => {
+    const sent = socketRef.current?.sendOrderRoll()
+    if (!sent) {
+      showToast('WebSocket chưa sẵn sàng.')
+    }
+  }
+
+  const handleGhostNudge = (turnId, delta) => {
+    const sent = socketRef.current?.sendGhostNudgeDice(turnId ?? gameState.turnId, delta)
+    if (!sent) {
+      showToast('WebSocket chưa sẵn sàng.')
+    }
+  }
+
+  const handleGhostPass = (turnId) => {
+    const sent = socketRef.current?.sendGhostPassInterrupt(turnId ?? gameState.turnId)
+    if (!sent) {
+      showToast('WebSocket chưa sẵn sàng.')
+    }
+  }
+
+  const handleSelectGhostCurse = (curseEffect) => {
+    const sent = socketRef.current?.sendGhostSelectCurse(curseEffect)
+    if (!sent) {
+      showToast('WebSocket chưa sẵn sàng.')
     }
   }
 
@@ -1434,12 +1847,15 @@ export default function GameRoomPage() {
     : []
 
   const timelineEntries = [
-    ...serverTimeline.map((e) => ({ ...e, key: `srv-${e.id}`, isLocal: false })),
+    ...serverTimeline
+      .slice()
+      .sort((a, b) => b.id - a.id)
+      .map((e) => ({ ...e, key: `srv-${e.id}`, isLocal: false })),
     ...localNotices,
   ]
     .sort((a, b) => {
-      if (b.ts !== a.ts) return b.ts - a.ts
       if (!a.isLocal && !b.isLocal) return b.id - a.id
+      if (b.ts !== a.ts) return b.ts - a.ts
       return a.isLocal ? -1 : 1
     })
     .slice(0, 60)
@@ -1566,14 +1982,33 @@ export default function GameRoomPage() {
           >
             <RefreshCw size={15} className={loadingSnapshot ? 'spin' : ''} />
           </button>
+          {isPlaying && myPlayer?.status !== 'BANKRUPT' && (
+            <button
+              type="button"
+              className="surrender-button"
+              onClick={() => setSurrenderModal(true)}
+              disabled={surrendering || leaving}
+              title="Đầu hàng và kết thúc tham gia trận đấu"
+            >
+              <Flag size={14} />
+              <span>Đầu hàng</span>
+            </button>
+          )}
           <button
             type="button"
             className="leave-button"
             onClick={leaveRoom}
             disabled={leaving}
+            title={isPlaying ? 'Thoát ra sảnh (vẫn giữ chỗ trong ván)' : 'Rời khỏi phòng chờ'}
           >
             <LogOut size={15} />
-            <span>{leaving ? 'Đang rời...' : 'Rời phòng'}</span>
+            <span>
+              {leaving
+                ? 'Đang thoát...'
+                : isPlaying
+                  ? 'Thoát phòng'
+                  : 'Rời phòng'}
+            </span>
           </button>
         </div>
       </header>
@@ -1660,9 +2095,11 @@ export default function GameRoomPage() {
                   Array.isArray(player.ownedTiles)
                     ? player.ownedTiles.length
                     : player.ownedCount ?? 0
+                const afkTurns = Number(player.consecutiveAfkTurns ?? 0)
+                const isGhostPlayer = player.status === 'GHOST'
                 return (
                   <div
-                    className={`player-row ${isTurn ? 'is-current' : ''} ${player.status === 'BANKRUPT' ? 'is-bankrupt' : ''} ${highlightedPlayerId === player.id ? 'is-highlighted' : ''}`}
+                    className={`player-row ${isTurn ? 'is-current' : ''} ${player.status === 'BANKRUPT' ? 'is-bankrupt' : ''} ${isGhostPlayer ? 'is-ghost' : ''} ${highlightedPlayerId === player.id ? 'is-highlighted' : ''}`}
                     key={player.id}
                     onMouseEnter={() => setHoveredPlayerId(player.id)}
                     onMouseLeave={() => setHoveredPlayerId((prev) => (prev === player.id ? null : prev))}
@@ -1672,7 +2109,7 @@ export default function GameRoomPage() {
                   >
                     <div className="player-info">
                       <div className="player-avatar" style={{ background: player.color }}>
-                        {player.avatar}
+                        {isGhostPlayer ? '👻' : player.avatar}
                       </div>
                       <div>
                         <h4>
@@ -1684,14 +2121,28 @@ export default function GameRoomPage() {
                           {isTurn && <i />}
                         </h4>
                         <p>
-                          <Home size={10} />
+                          <Home size={10} style={{ display: 'inline', verticalAlign: '-1px', marginRight: 3 }} />
                           {ownedCount} đất <b className="meta-dot">•</b>{' '}
                           {player.status === 'IN_JAIL'
                             ? `Trong tù (${player.turnsInJail ?? 0}/3)`
                             : player.status === 'BANKRUPT'
                               ? 'Phá sản'
-                              : tileAt?.name || `Ô #${player.position}`}
+                              : isGhostPlayer
+                                ? `Bóng ma • ${tileAt?.name || `Ô #${player.position}`}`
+                                : tileAt?.name || `Ô #${player.position}`}
                         </p>
+                        {(isGhostPlayer || (afkTurns > 0 && player.status !== 'BANKRUPT')) && (
+                          <div className="player-badges-row">
+                            {isGhostPlayer && (
+                              <span className="badge-ghost">
+                                👻 Bóng ma • Oán hận: {player.grudgePoints ?? 0}
+                              </span>
+                            )}
+                            {afkTurns > 0 && player.status !== 'BANKRUPT' && (
+                              <span className="badge-afk">AFK {afkTurns}/10</span>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
                     <strong>
@@ -1780,7 +2231,14 @@ export default function GameRoomPage() {
             sellableTileIndices={myOwnedTilesForSale.map((t) => t.index)}
             forcedDiceValue={gameState.forcedDiceValue ?? null}
             lastRollerName={lastRollerName}
-            actionBanner={actionBanner}
+            centerEvent={centerEvent}
+            orderRoll={gameState.orderRoll}
+            orderRollCountdown={orderRollCountdown}
+            onOrderRoll={handleOrderRoll}
+            ghostInterrupt={gameState.ghostInterrupt}
+            ghostInterruptCountdown={ghostInterruptCountdown}
+            onGhostNudge={handleGhostNudge}
+            onGhostPass={handleGhostPass}
           />
           <div className="status-pill">
             <div>
@@ -1803,6 +2261,62 @@ export default function GameRoomPage() {
         </section>
 
         <aside className="right-panel">
+          {myPlayer?.status === 'GHOST' && (
+            <section className="glass-card ghost-hud-card" aria-label="Bảng điều khiển Bóng ma Báo thù">
+              <div className="card-title">
+                <span>
+                  <Ghost size={14} style={{ color: '#e9d5ff' }} />
+                  Bóng ma Báo thù
+                </span>
+                <b style={{ color: '#e9d5ff' }}>Oán hận: {myPlayer.grudgePoints ?? 0}/10</b>
+              </div>
+              <div className="ghost-hud-meta">
+                <div>
+                  <span>Kẻ thù (Nemesis)</span>
+                  <strong>
+                    {myPlayer.nemesisId
+                      ? gameState.players.find((p) => p.id === myPlayer.nemesisId)?.name ||
+                        myPlayer.nemesisId
+                      : 'Tất cả đối thủ'}
+                  </strong>
+                </div>
+                <div className="ghost-grudge-bar">
+                  <i style={{ width: `${Math.min(100, ((myPlayer.grudgePoints ?? 0) / 10) * 100)}%` }} />
+                </div>
+              </div>
+              <div className="ghost-curse-options">
+                <button
+                  type="button"
+                  className={`ghost-curse-option ${(myPlayer.ghostCursePreference || 'RENT_HALVED') === 'RENT_HALVED' ? 'is-active' : ''}`}
+                  onClick={() => handleSelectGhostCurse('RENT_HALVED')}
+                >
+                  <span>Ám giảm 50% tiền thuê (2 lượt)</span>
+                  <small>Giảm một nửa tiền thuê đất đối thủ thu được</small>
+                </button>
+                <button
+                  type="button"
+                  className={`ghost-curse-option ${myPlayer.ghostCursePreference === 'NO_UPGRADE' ? 'is-active' : ''}`}
+                  onClick={() => handleSelectGhostCurse('NO_UPGRADE')}
+                >
+                  <span>Ám khóa nâng cấp nhà (2 lượt)</span>
+                  <small>Ngăn không cho xây nhà / khách sạn trên ô đất</small>
+                </button>
+              </div>
+              <button
+                type="button"
+                className="ghost-roll-btn"
+                disabled={!canRoll || rolling}
+                onClick={rollDice}
+              >
+                <Ghost size={16} />
+                {rolling ? 'Đang gieo...' : canRoll ? 'Gieo xúc xắc Bóng ma' : 'Chờ lượt Bóng ma'}
+              </button>
+              <p className="ghost-revive-hint">
+                Đi qua đất kẻ thù để gieo lời nguyền. Tiêu 2 Oán hận để bẻ xúc xắc ±1 khi đối thủ tung!
+              </p>
+            </section>
+          )}
+
           <section className="glass-card action-card-panel">
             <div className="card-title">
               <span>
@@ -2093,6 +2607,45 @@ export default function GameRoomPage() {
           </section>
         </aside>
       </div>
+
+      {surrenderModal && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Xác nhận đầu hàng">
+          <div className="confirm-modal">
+            <p className="eyebrow">Hành động không thể hoàn tác</p>
+            <h2>Xác nhận đầu hàng?</h2>
+            <p>
+              Bạn sẽ tuyên bố phá sản hoàn toàn, chuyển giao tài sản còn lại và rời khỏi trận đấu
+              này ngay lập tức.
+            </p>
+            <div className="confirm-modal-actions">
+              <button
+                type="button"
+                className="confirm-secondary"
+                disabled={surrendering}
+                onClick={() => setSurrenderModal(false)}
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                className="confirm-danger"
+                disabled={surrendering}
+                onClick={confirmSurrender}
+              >
+                {surrendering ? 'Đang xử lý...' : 'Xác nhận đầu hàng'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <SessionGuardModal
+        open={tabGuard.tabConflict}
+        takingOver={tabGuard.takingOver}
+        errorMsg={tabGuard.takeoverError}
+        onConfirm={tabGuard.confirmTakeover}
+        onCancel={tabGuard.cancelTakeover}
+      />
 
       {toast && (
         <div className="game-toast" role="status">
