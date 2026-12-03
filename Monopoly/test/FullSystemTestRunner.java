@@ -70,6 +70,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -742,8 +743,8 @@ public class FullSystemTestRunner {
             timerService.startTurnTimer("r-timer", timerRoom.getTurnId(), timerEngine);
             assertTrue(timeoutFired.await(4, TimeUnit.SECONDS), "TurnTimerService fired timeout within 4s");
 
-            // Wait briefly for BotController takeover + turn advance
-            long deadline = System.currentTimeMillis() + 3000;
+            // Wait briefly for BotController takeover + turn advance (bot rolls sleep diceTotal * 110ms per roll)
+            long deadline = System.currentTimeMillis() + 8000;
             while (System.currentTimeMillis() < deadline && timerRoom.getTurnId() == 1) {
                 Thread.sleep(50);
             }
@@ -1173,7 +1174,7 @@ public class FullSystemTestRunner {
                 boolean testedBuyProperty = false;
                 boolean testedEndTurn = false;
 
-                for (int step = 0; step < 8 && !(testedBuyProperty && testedEndTurn); step++) {
+                for (int step = 0; step < 16 && !(testedBuyProperty && testedEndTurn); step++) {
                     String curPlayerId = (String) snap1.get("currentPlayerId");
                     int curTurnId = ((Number) snap1.get("turnId")).intValue();
                     String curPhase = (String) snap1.get("phase");
@@ -1384,21 +1385,20 @@ public class FullSystemTestRunner {
                 assertNotNull(turnChangedMsg.get("payload"), "Bot TURN_CHANGED received");
 
                 // Verify latest snapshot after bot turn has fresh deadline & [Bot] log
-                Map<String, Object> postBotSnap = awaitTopicMessageOfType(c1, topicDest, "GAME_STATE_SNAPSHOT", 5000);
-                Map<String, Object> postBotPayload = MiniJson.parseObject((String) postBotSnap.get("payload"));
-                // Drain TURN_TIMED_OUT / EXTRA_ROLL snapshots if consumed before final TURN_ENDED snapshot
-                for (int i = 0; i < 6; i++) {
-                    @SuppressWarnings("unchecked")
-                    List<Object> curLogs = (List<Object>) postBotPayload.get("logs");
-                    if (curLogs != null && curLogs.stream().anyMatch(l -> String.valueOf(l).contains("[Bot]"))
-                            && ((Number) postBotPayload.get("turnDeadlineEpochMs")).longValue() > 0L) {
-                        break;
+                Map<String, Object> postBotPayload = awaitSnapshotMatching(c1, topicDest, s -> {
+                    Object logsObj = s.get("logs");
+                    if (!(logsObj instanceof List<?> curLogs)) {
+                        return false;
                     }
-                    Map<String, Object> nextSnap = awaitTopicMessageOfType(c1, topicDest, "GAME_STATE_SNAPSHOT", 3000);
-                    postBotPayload = MiniJson.parseObject((String) nextSnap.get("payload"));
-                }
+                    boolean hasBotLog = curLogs.stream().anyMatch(l -> String.valueOf(l).contains("[Bot]"));
+                    long deadline = ((Number) s.get("turnDeadlineEpochMs")).longValue();
+                    return hasBotLog && deadline > 0L;
+                }, 8000);
                 assertTrue(((Number) postBotPayload.get("turnDeadlineEpochMs")).longValue() > 0L,
-                        "Post-bot snapshot turnDeadlineEpochMs > 0");
+                        "Post-bot snapshot turnDeadlineEpochMs > 0 (got=" + postBotPayload.get("turnDeadlineEpochMs")
+                                + ", phase=" + postBotPayload.get("phase")
+                                + ", turnId=" + postBotPayload.get("turnId")
+                                + ", roomStatus=" + postBotPayload.get("roomStatus") + ")");
                 @SuppressWarnings("unchecked")
                 List<Object> botLogs = (List<Object>) postBotPayload.get("logs");
                 assertTrue(botLogs.stream().anyMatch(l -> String.valueOf(l).contains("hết giờ lượt #")),
@@ -1659,24 +1659,41 @@ public class FullSystemTestRunner {
                 Map<String, Object> snap = completeOrderRoll(roomId, topicDest, List.of(c1, c2), List.of(c1, c2)).get(0);
 
                 boolean upgraded = false;
-                for (int step = 0; step < 16 && !upgraded; step++) {
+                for (int step = 0; step < 24 && !upgraded; step++) {
                     String curId = (String) snap.get("currentPlayerId");
                     int tid = ((Number) snap.get("turnId")).intValue();
                     StompWsClient activeClient = p1.userId.equals(curId) ? c1 : c2;
 
+                    Map<String, Object> curPlayerObj = findPlayerInSnapshot(snap, curId);
+                    if ("IN_JAIL".equals(curPlayerObj.get("status"))) {
+                        activeClient.send("/app/room/" + roomId + "/pay-bail", "{\"turnId\":" + tid + "}");
+                        snap = awaitSnapshotMatching(c1, topicDest,
+                                s -> !"IN_JAIL".equals(findPlayerInSnapshot(s, curId).get("status")), 4000);
+                    }
+
+                    final int rollTid = tid;
                     activeClient.send("/app/room/" + roomId + "/roll-dice", "{\"turnId\":" + tid + "}");
-                    snap = awaitGameSnapshot(c1, topicDest, 4000);
+                    snap = awaitSnapshotMatching(c1, topicDest,
+                            s -> !"AWAITING_ROLL".equals(s.get("phase"))
+                                    || ((Number) s.get("turnId")).intValue() > rollTid
+                                    || "FINISHED".equals(s.get("roomStatus")), 4000);
                     if (!"AWAITING_DECISION".equals(snap.get("phase"))) {
                         continue;
                     }
 
                     int pos = findPlayerPosition(snap, curId);
                     Map<String, Object> tile = findTile(snap, pos);
-                    if ("STREET".equals(tile.get("type")) && tile.get("ownerId") == null) {
+                    Object ownerId = tile.get("ownerId");
+                    long price = tile.get("price") instanceof Number ? ((Number) tile.get("price")).longValue() : 0L;
+                    long money = ((Number) findPlayerInSnapshot(snap, curId).get("money")).longValue();
+                    if ("STREET".equals(tile.get("type"))
+                            && (ownerId == null || "".equals(ownerId))
+                            && price > 0 && money >= price) {
                         activeClient.send("/app/room/" + roomId + "/buy-property",
                                 "{\"turnId\":" + tid + ",\"tileIndex\":" + pos + "}");
                         awaitTopicMessageOfType(c1, topicDest, "PROPERTY_BOUGHT", 4000);
-                        snap = awaitGameSnapshot(c1, topicDest, 4000);
+                        snap = awaitSnapshotMatching(c1, topicDest,
+                                s -> curId.equals(findTile(s, pos).get("ownerId")), 4000);
 
                         activeClient.send("/app/room/" + roomId + "/upgrade-property",
                                 "{\"turnId\":" + tid + ",\"tileIndex\":" + pos + "}");
@@ -1694,7 +1711,8 @@ public class FullSystemTestRunner {
                     }
 
                     activeClient.send("/app/room/" + roomId + "/end-turn", "{\"turnId\":" + tid + "}");
-                    snap = awaitGameSnapshot(c1, topicDest, 4000);
+                    snap = awaitSnapshotMatching(c1, topicDest,
+                            s -> "AWAITING_ROLL".equals(s.get("phase")) || "FINISHED".equals(s.get("roomStatus")), 4000);
                 }
                 assertTrue(upgraded, "Successfully landed on, bought, and upgraded a StreetProperty via STOMP");
             }
@@ -1934,7 +1952,7 @@ public class FullSystemTestRunner {
 
                 // Roll until we reach AWAITING_DECISION (or timeout triggers on AWAITING_ROLL and advances)
                 boolean testedDecisionTimeout = false;
-                for (int i = 0; i < 6 && !testedDecisionTimeout; i++) {
+                for (int i = 0; i < 12 && !testedDecisionTimeout; i++) {
                     String curId = (String) snap.get("currentPlayerId");
                     int tid = ((Number) snap.get("turnId")).intValue();
                     if (u1.userId.equals(curId)) {
@@ -1955,7 +1973,8 @@ public class FullSystemTestRunner {
 
                         Map<String, Object> tcMsg = awaitTopicMessageOfType(c1, topicDest, "TURN_CHANGED", 5000);
                         Map<String, Object> tcPayload = MiniJson.parseObject((String) tcMsg.get("payload"));
-                        if ("EXTRA_ROLL".equals(tcPayload.get("code"))) {
+                        int extraRolls = 0;
+                        while ("EXTRA_ROLL".equals(tcPayload.get("code")) && extraRolls++ < 3) {
                             tcMsg = awaitTopicMessageOfType(c1, topicDest, "TURN_CHANGED", 5000);
                             tcPayload = MiniJson.parseObject((String) tcMsg.get("payload"));
                         }
@@ -2208,8 +2227,7 @@ public class FullSystemTestRunner {
 
             GameRoom room = roomManager.getRoom(roomId);
             GameEngine engine = roomManager.getEngine(roomId);
-            engine.submitOrderRoll(roomId, p1.userId, "ord-sh-1");
-            engine.submitOrderRoll(roomId, p2.userId, "ord-sh-2");
+            completeOrderRollDirect(engine, roomId);
             Player firstPlayer = room.getCurrentPlayer();
             Player secondPlayer = room.getPlayers().stream()
                     .filter(p -> !p.getId().equals(firstPlayer.getId())).findFirst().orElseThrow();
@@ -2548,8 +2566,7 @@ public class FullSystemTestRunner {
 
             GameRoom room = roomManager.getRoom(roomId);
             GameEngine engine = roomManager.getEngine(roomId);
-            engine.submitOrderRoll(roomId, p1.userId, "ord-sell-1");
-            engine.submitOrderRoll(roomId, p2.userId, "ord-sell-2");
+            completeOrderRollDirect(engine, roomId);
             Player player1 = room.getCurrentPlayer();
             Player player2 = room.getPlayers().stream().filter(p -> !p.getId().equals(player1.getId())).findFirst().orElseThrow();
             String firstToken = player1.getId().equals(p1.userId) ? p1.token : p2.token;
@@ -2572,7 +2589,8 @@ public class FullSystemTestRunner {
                 assertTrue(initSnap.containsKey("forcedDiceValue"), "Snapshot has forcedDiceValue");
 
                 c1.send("/app/room/" + roomId + "/roll-dice", "{\"turnId\":" + room.getTurnId() + "}");
-                Map<String, Object> debtSnap = awaitGameSnapshot(c1, topicDest, 4000);
+                Map<String, Object> debtSnap = awaitSnapshotMatching(c1, topicDest,
+                        s -> "AWAITING_DEBT_SETTLEMENT".equals(s.get("phase")), 4000);
                 assertEquals("AWAITING_DEBT_SETTLEMENT", debtSnap.get("phase"), "Phase is AWAITING_DEBT_SETTLEMENT");
 
                 c1.send("/app/room/" + roomId + "/sell-property",
@@ -2621,8 +2639,7 @@ public class FullSystemTestRunner {
 
             GameRoom room = roomManager.getRoom(roomId);
             GameEngine engine = roomManager.getEngine(roomId);
-            engine.submitOrderRoll(roomId, p1.userId, "ord-bc-1");
-            engine.submitOrderRoll(roomId, p2.userId, "ord-bc-2");
+            completeOrderRollDirect(engine, roomId);
             Player firstPlayer = room.getCurrentPlayer();
             Player secondPlayer = room.getPlayers().stream().filter(p -> !p.getId().equals(firstPlayer.getId())).findFirst().orElseThrow();
             String firstToken = firstPlayer.getId().equals(p1.userId) ? p1.token : p2.token;
@@ -2796,8 +2813,7 @@ public class FullSystemTestRunner {
             // Also verify STOMP /sell-property logs exactly once
             GameRoom room = rms.getRoom(roomId);
             GameEngine engine = rms.getEngine(roomId);
-            engine.submitOrderRoll(roomId, u1.userId, "ord-sr-1");
-            engine.submitOrderRoll(roomId, u2.userId, "ord-sr-2");
+            completeOrderRollDirect(engine, roomId);
             Player p1 = room.getCurrentPlayer();
             String firstToken = p1.getId().equals(u1.userId) ? u1.token : u2.token;
             StreetProperty prop = (StreetProperty) room.getBoard().getTile(1);
@@ -2857,8 +2873,7 @@ public class FullSystemTestRunner {
 
             GameRoom room = rms.getRoom(roomId);
             GameEngine engine = rms.getEngine(roomId);
-            engine.submitOrderRoll(roomId, u1.userId, "ord-ev-1");
-            engine.submitOrderRoll(roomId, u2.userId, "ord-ev-2");
+            completeOrderRollDirect(engine, roomId);
             List<EngineEvent> captured = new CopyOnWriteArrayList<>();
             engine.addEventListener(captured::add);
 
@@ -3014,8 +3029,7 @@ public class FullSystemTestRunner {
 
             GameRoom room = rms.getRoom(roomId);
             GameEngine engine = rms.getEngine(roomId);
-            engine.submitOrderRoll(roomId, u1.userId, "ord-bo-1");
-            engine.submitOrderRoll(roomId, u2.userId, "ord-bo-2");
+            completeOrderRollDirect(engine, roomId);
             Player p1 = room.getPlayers().get(0);
             Player p2 = room.getPlayers().get(1);
             String firstToken = p1.getId().equals(u1.userId) ? u1.token : u2.token;
@@ -3604,9 +3618,7 @@ public class FullSystemTestRunner {
 
             GameRoom room = rms.getRoom(roomId);
             GameEngine engine = rms.getEngine(roomId);
-            engine.submitOrderRoll(roomId, u1.userId, "ord-l1");
-            engine.submitOrderRoll(roomId, u2.userId, "ord-l2");
-            engine.submitOrderRoll(roomId, u3.userId, "ord-l3");
+            completeOrderRollDirect(engine, roomId);
 
             Player p1 = room.getPlayers().get(0);
             Player p2 = room.getPlayers().get(1);
@@ -3866,6 +3878,10 @@ public class FullSystemTestRunner {
 
         // 2 & 3. Fresh room for 3 timeouts -> manual reset to 0 -> 10 consecutive timeouts -> AFK_SURRENDER
         GameRoom room = new GameRoom("suite-h-afk", "AFK Room", 3);
+        room.getSettings().setWinTwoHotelMonopolies(false);
+        room.getSettings().setWinThreeRailroads(false);
+        room.getSettings().setWinThreeColorMonopolies(false);
+        room.getSettings().setWinTurnLimit(false);
         Player p1 = new Player("afk-1", "AfkUser", 2_000_000);
         Player p2 = new Player("afk-2", "Active2", 2_000_000);
         Player p3 = new Player("afk-3", "Active3", 2_000_000);
@@ -3883,6 +3899,7 @@ public class FullSystemTestRunner {
             ActionResult to = engine.handleTimeout(room.getId(), p1.getId(), tid, "afk-pre-" + k);
             assertEquals("OK", to.getCode(), "Timeout #" + k + " OK");
             assertEquals(k, p1.getConsecutiveAfkTurns(), "AFK count == " + k);
+            room.setForcedDiceValue(3);
             BotController.processBotTurn(engine);
             while (room.getCurrentPlayer() != p1) {
                 Player cur = room.getCurrentPlayer();
@@ -4259,6 +4276,19 @@ public class FullSystemTestRunner {
             snaps.add(postSnap);
         }
         return snaps;
+    }
+
+    private static void completeOrderRollDirect(GameEngine engine, String roomId) {
+        for (int round = 0; round < 10 && engine.getCurrentPhase() == TurnPhase.ORDER_ROLLING; round++) {
+            for (String pid : engine.getActiveOrderRollPlayerIds()) {
+                if (engine.getCurrentPhase() != TurnPhase.ORDER_ROLLING) {
+                    break;
+                }
+                engine.submitOrderRoll(roomId, pid, "ord-auto-" + UUID.randomUUID());
+            }
+        }
+        assertFalse(engine.getCurrentPhase() == TurnPhase.ORDER_ROLLING,
+                "Order roll did not complete within 10 rounds");
     }
 
     private static Map<String, Object> awaitSnapshotMatching(

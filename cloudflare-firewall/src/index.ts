@@ -165,6 +165,8 @@ export default {
       path.startsWith('/api/rooms') ||
       path.startsWith('/api/game') ||
       path.startsWith('/api/v1/rooms') ||
+      path.startsWith('/api/v1/matches') ||
+      path.startsWith('/api/matches') ||
       path === '/api/v1/auth/me' ||
       path === '/api/auth/me' ||
       path === '/api/v1/auth/logout' ||

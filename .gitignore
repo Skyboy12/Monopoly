@@ -51,3 +51,7 @@ reportpr.md
 TODO.md
 LOCAL_SERVER.md
 *.class
+
+### Report DOCX & Diagrams ###
+*.docx
+docs/report-diagrams/
